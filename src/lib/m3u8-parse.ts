@@ -1,4 +1,4 @@
-import { makeAbsolute, stripAdGroups, documentBaseURI } from './m3u8';
+import { makeAbsolute, stripAdGroups, documentBaseURI, proxyBaseFor, isProxiedUri } from './m3u8';
 
 /**
  * m3u8 播放列表解析（预取器与离线下载共用）。
@@ -100,6 +100,13 @@ function parseAesConf(line: string): AesConf | undefined {
 export interface ParseOptions {
   /** 剔除广告段（URL 特征的中插段 + 片头无特征插入段）；缺省 true */
   stripLeadAd?: boolean;
+  /**
+   * 下载等场景拉取走本站代理（/api/proxy 转发上游，规避浏览器直连的 CORS 拦截）。
+   * 代理返回的 m3u8 已被 rewriteM3u8 重写：分片/key 行全部变成同源代理地址，
+   * 因此解析基址也必须用代理地址——否则重写后的相对分片会按源站域名错误绝对化
+   * （源站上并不存在 /api/proxy 路径，下载会打到错误的跨域地址）。
+   */
+  fetchProxy?: boolean;
 }
 
 /** 解析播放列表：master 递归选档，media 输出分片清单。fetch 失败 / 超限直接抛错由调用方降级 */
@@ -114,7 +121,9 @@ export async function parseM3u8Playlist(
   // 否则 new URL(相对分片, 相对基址) 抛错，segments[].url 就停留在相对形式，
   // 与 hls.js 按绝对清单地址解析出的同一个分片不再是同一个缓存 key
   const base = makeAbsolute(url, documentBaseURI());
-  const res = await fetch(base, { headers: { Accept: '*/*' } });
+  // fetchProxy：拉取与解析基址统一用代理地址（见 ParseOptions.fetchProxy 注释）
+  const proxyBase = opts?.fetchProxy && !isProxiedUri(base) ? proxyBaseFor(base) : base;
+  const res = await fetch(proxyBase, { headers: { Accept: '*/*' } });
   if (!res.ok) throw new Error(`m3u8 拉取失败：HTTP ${res.status}`);
   // 剔除片头广告段要在统计时长/分片之前做，下载产物才不会带上广告
   const text = opts?.stripLeadAd === false ? await res.text() : stripAdGroups(await res.text());
@@ -136,7 +145,7 @@ export async function parseM3u8Playlist(
       }
       if (!line || line.startsWith('#')) continue;
       if (pending) {
-        const abs = makeAbsolute(line, base);
+        const abs = makeAbsolute(line, proxyBase);
         variants.push({
           url: abs,
           bandwidth: pending.bandwidth,
@@ -162,7 +171,7 @@ export async function parseM3u8Playlist(
     if (line.startsWith('#EXT-X-KEY')) {
       // 取最后一次出现的 KEY（逐段换 key 的源不在支持范围）
       const conf = parseAesConf(line);
-      if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, base) };
+      if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, proxyBase) };
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {
@@ -174,7 +183,7 @@ export async function parseM3u8Playlist(
       continue;
     }
     if (!line || line.startsWith('#')) continue;
-    segments.push({ url: makeAbsolute(line, base), duration: pendingDuration });
+    segments.push({ url: makeAbsolute(line, proxyBase), duration: pendingDuration });
     pendingDuration = 0;
   }
   if (!segments.length) throw new Error('m3u8 未解析到分片');

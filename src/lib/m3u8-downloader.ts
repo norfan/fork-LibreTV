@@ -1,12 +1,15 @@
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import { StreamingTransmuxer } from './mp4-transmuxer';
+import { IS_NATIVE_APP, proxyUrl } from './native-env';
 
 /**
  * 整集离线下载：
  * - 分片并发下载（默认 8），单分片 3 次重试，已下载分片写入 Cache Storage
  *   （`libretv-dl-v1` 桶）实现网络层断点——中断后续传不再耗流量；
+ * - **边下边写**：分片到达即按序写入保存目标（连续段 drain），磁盘文件随下载
+ *   实时增长——避免「全部分片下完才开始写盘，中途查看文件永远是 0kb」；
  * - AES-128 解密用 WebCrypto AES-CBC（HLS 标准），不引入 CryptoJS；
- * - 输出：TS 直接顺序拼接；MP4 经 mux.js 流式转封装（边下边写，不聚整集）；
+ * - 输出：TS 直接顺序拼接；MP4 经 mux.js 流式转封装（边下边转边写，不聚整集）；
  * - 保存目标（FS Access / 内存）由调用方在用户手势内选好传入，本模块只管写。
  *
  * 文件层断点的现实约束：FS Access 句柄与内存 Blob 都活不过页面刷新，
@@ -76,7 +79,9 @@ export async function clearDownloadChunks(taskId: string): Promise<void> {
   } catch { /* 忽略 */ }
 }
 
-async function fetchSegment(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
+async function fetchSegment(rawUrl: string, signal: AbortSignal): Promise<ArrayBuffer> {
+  // 原生壳：分片经本地透传代理（m3u8 由代理重写后 url 已是本地地址，此处幂等）
+  const url = IS_NATIVE_APP ? proxyUrl(rawUrl) : rawUrl;
   const res = await fetch(url, { signal: AbortSignal.any([AbortSignal.timeout(SEGMENT_TIMEOUT_MS), signal]), headers: { Accept: '*/*' } });
   if (!res.ok) throw new Error(`分片 HTTP ${res.status}`);
   return res.arrayBuffer();
@@ -131,7 +136,25 @@ export interface DownloadJobOptions {
  * 在用户手势内 pickSaveTarget、构造 AbortSignal/PauseResumeController、
  * 更新 Dexie 任务状态；本函数只负责解析 → 并发下载 → 顺序写出。
  */
+/**
+ * 执行一次整集下载（带收尾清理）：
+ * - 用户取消 / 任一步失败：调用 target.abort() 关闭句柄并清理已写出的部分文件
+ *   （桌面端默认下载目录不留打不开的残file；内存目标仅清空缓冲）；
+ * - 成功：target.close() 已在写出末尾调用，不重复收尾。
+ */
 export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
+  try {
+    await runDownloadJobInner(opts);
+    if (opts.signal.aborted) {
+      try { await opts.target.abort(); } catch { /* 忽略 */ }
+    }
+  } catch (err) {
+    try { await opts.target.abort(); } catch { /* 忽略 */ }
+    throw err;
+  }
+}
+
+async function runDownloadJobInner(opts: DownloadJobOptions): Promise<void> {
   const { taskId, url, format, signal, pause, onProgress, target } = opts;
   const concurrency = Math.min(Math.max(opts.concurrency ?? 8, 1), 16);
 
@@ -145,12 +168,13 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
     });
   };
 
-  // —— 解析（重试 2 次） ——
+  // —— 解析（重试 2 次；fetchProxy：m3u8/分片/key 均经本站代理拉取，
+  // 浏览器同源请求规避源站 CORS——播放侧 hls.js 同理，播放能看的源下载才可能成功） ——
   let parsed: ParsedPlaylist;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      parsed = await parseM3u8Playlist(url, 0, undefined, { stripLeadAd: true });
+      parsed = await parseM3u8Playlist(url, 0, undefined, { stripLeadAd: true, fetchProxy: true });
       lastErr = undefined;
       break;
     } catch (err) {
@@ -173,38 +197,90 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
     aesKey = await res.arrayBuffer();
   }
 
-  // —— 并发下载分片（Cache Storage 断点） ——
   const cache = await caches.open(DL_CACHE_NAME);
   const chunkKey = (index: number) => dlChunkKey(taskId, index);
+
+  // —— 边下边写 ——
+  // 分片并发下载（Cache Storage 断点），到达的分片乱序存入 pending；
+  // 只有连续段（nextToWrite 起）才解密并顺序写入保存目标——每写一片，
+  // 磁盘文件就增长一片（而不是像早期版本：全部分片下完才开始写盘，
+  // 导致用户下载中途查看文件永远是 0kb）。
+  // 暂停/取消：worker 与写出循环都在检查点挂起；恢复后从 nextToWrite 继续，
+  // 已写内容保留（打开目标时截断重建的场景见 openDesktopWriteTarget 注释）。
+  const pending = new Map<number, ArrayBuffer>();
   let cursor = 0;
-  // 恢复：统计已有分片数作为起点
-  let current = 0;
-  for (let i = 1; i <= total; i++) {
-    if (await cache.match(new Request(chunkKey(i)))) current += 1;
-  }
-  report(current, total, 'downloading');
+  let nextToWrite = 1;
+  let written = 0;
+  let flushing = false;
+  let writeError: unknown = null;
+  let transmuxer: StreamingTransmuxer | null = null;
+
+  const writeOne = async (index: number, data: ArrayBuffer) => {
+    let buf = data;
+    if (aesKey && parsed.aesConf) {
+      buf = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, index - 1);
+    }
+    if (format === 'MP4') {
+      // 流式转封装：首个分片输出 init+moof/mdat，收尾 finish 时写 moov 并 close
+      if (!transmuxer) {
+        transmuxer = new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration });
+      }
+      await transmuxer.pushAndTransmux(new Uint8Array(buf));
+    } else {
+      await target.write(new Uint8Array(buf));
+    }
+  };
+
+  /** 顺序写出：单驱（flushing 防重入），drain 连续段后即返回 */
+  const flushWrites = async () => {
+    if (flushing) return;
+    flushing = true;
+    try {
+      while (pending.has(nextToWrite)) {
+        if (signal.aborted) return;
+        await pause.waitIfPaused();
+        if (signal.aborted) return;
+        const data = pending.get(nextToWrite)!;
+        pending.delete(nextToWrite);
+        await writeOne(nextToWrite, data);
+        nextToWrite += 1;
+        written += 1;
+        report(written, total, 'downloading');
+      }
+    } catch (err) {
+      writeError = err;
+    } finally {
+      flushing = false;
+    }
+  };
 
   const worker = async (): Promise<void> => {
     while (cursor < total) {
-      if (signal.aborted) return;
+      if (signal.aborted || writeError) return;
       await pause.waitIfPaused();
       const index = ++cursor; // 1 基
-      if (signal.aborted) return;
+      // 并发 worker 竞争游标：多个 worker 同时通过上面的 while 检查时，
+      // cursor 可能被冲到 total 以上——多出的 worker 直接退出，
+      // 否则会对不存在的分片反复重试最终拖垮整个任务
+      if (index > total) return;
+      if (signal.aborted || writeError) return;
       await pause.waitIfPaused();
       const cached = await cache.match(new Request(chunkKey(index)));
       if (cached) {
-        // 已在恢复预统计里计入，不再累加——否则续传时进度重复计数超过 100%
+        // 已下载过（断点续传）：直接送入写出队列，不再耗流量
+        pending.set(index, await cached.arrayBuffer());
+        await flushWrites();
         continue;
       }
       const seg = parsed.segments[index - 1];
       let buffer: ArrayBuffer | undefined;
       for (let retry = 0; retry < MAX_SEGMENT_RETRIES; retry++) {
-        if (signal.aborted) return;
+        if (signal.aborted || writeError) return;
         try {
           buffer = await fetchSegment(seg.url, signal);
           break;
         } catch {
-          if (signal.aborted) return;
+          if (signal.aborted || writeError) return;
           await new Promise((r) => setTimeout(r, 1000 * (retry + 1)));
         }
       }
@@ -215,43 +291,26 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
         new Request(chunkKey(index)),
         new Response(buffer.slice(0), { headers: { 'Content-Type': 'video/mp2t' } })
       );
-      current += 1;
-      report(current, total, 'downloading');
+      pending.set(index, buffer);
+      await flushWrites();
     }
   };
   await Promise.all(Array.from({ length: concurrency }, worker));
   if (signal.aborted) return;
+  if (writeError) throw writeError;
+  // 兜底 drain：正常路径最后一个 worker 的 flush 已写完，双保险
+  await flushWrites();
+  if (signal.aborted) return;
+  if (writeError) throw writeError;
+  if (written !== total) {
+    throw new Error(`写出不完整（${written}/${total} 分片），请重试`);
+  }
 
-  // —— 顺序写出（转封装 / 拼接） ——
-  report(total, total, 'processing');
+  // —— 收尾：MP4 写 moov 并关闭；TS 直接关闭 ——
   if (format === 'MP4') {
-    // 传入整集时长：mux.js 恒把 moov 时长写成 0xFFFFFFFF（timescale 90000
-    // → 播放器显示 13:15:21），必须在写出 initSegment 前回填真实值
-    const transmuxer = new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration });
-    for (let i = 1; i <= total; i++) {
-      if (signal.aborted) return;
-      await pause.waitIfPaused();
-      const resp = await cache.match(new Request(chunkKey(i)));
-      if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
-      let data = await resp.arrayBuffer();
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
-      }
-      await transmuxer.pushAndTransmux(new Uint8Array(data));
-    }
-    await transmuxer.finish();
+    report(total, total, 'processing');
+    await transmuxer!.finish();
   } else {
-    for (let i = 1; i <= total; i++) {
-      if (signal.aborted) return;
-      await pause.waitIfPaused();
-      const resp = await cache.match(new Request(chunkKey(i)));
-      if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
-      let data = await resp.arrayBuffer();
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
-      }
-      await target.write(new Uint8Array(data));
-    }
     await target.close();
   }
   report(total, total, 'done');

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { ThemeToggle } from './theme';
 import { SourceManagerDrawer } from './source-manager';
@@ -9,7 +9,7 @@ import { HistoryPanel } from './history-panel';
 import { requestShowDownloadManager } from './download-manager';
 import { Icon } from './icon';
 import { SearchHistoryDropdown, useSearchHistory } from './search-history';
-import { cn } from '@/lib/utils';
+import { cn, sanitizeSearchQuery } from '@/lib/utils';
 
 /** 顶部导航：Logo、搜索框（首页外）、历史、设置 */
 export function Header({ showSearch = false }: { showSearch?: boolean }) {
@@ -20,9 +20,11 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
   const [query, setQuery] = useState('');
   // 与首页搜索框共用同一套「最近搜索」下拉逻辑
   const searchHistory = useSearchHistory(query);
+  /** 中文输入法组合输入进行中：避免受控值被重置导致无法输入 */
+  const isComposingRef = useRef(false);
 
   const submitSearch = (text: string) => {
-    const q = text.trim().slice(0, 100);
+    const q = sanitizeSearchQuery(text);
     if (!q) return;
     searchHistory.close();
     router.push(`/?s=${encodeURIComponent(q)}`, { scroll: false });
@@ -65,7 +67,15 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
                   value={query}
                   maxLength={100}
                   onChange={(e) => {
-                    setQuery(e.target.value);
+                    if (!isComposingRef.current) setQuery(e.target.value);
+                    searchHistory.resetActive();
+                  }}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={(e) => {
+                    isComposingRef.current = false;
+                    setQuery((e.currentTarget as HTMLInputElement).value);
                     searchHistory.resetActive();
                   }}
                   onFocus={searchHistory.onFocus}

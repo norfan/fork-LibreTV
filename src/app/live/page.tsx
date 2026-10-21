@@ -21,6 +21,7 @@ import { LiveEpgPanel } from '@/components/live-epg-panel';
 import { Spinner } from '@/components/states';
 import { useAuth } from '@/components/auth';
 import { allLiveSources, useAppStore } from '@/lib/store';
+import { dedupeLiveChannelsWithMirrors } from '@/lib/live-channel-dedup';
 import { cn } from '@/lib/utils';
 import { SmartImage } from '@/components/smart-image';
 
@@ -28,7 +29,7 @@ import { SmartImage } from '@/components/smart-image';
  * 直播页：左侧播放器 + 频道信息 + 节目单；右侧频道侧栏。
  * 状态由 URL 驱动（?url=&name=&group=&tvgId=&epg=），支持频道深链与刷新保持。
  * 换台路径：侧栏点击、全局 ↑↓ 键盘、播放器控制条上一台/下一台（全屏可用）。
- * 移动端侧栏为底部抽屉（右下角 FAB 呼出，选中频道后自动收起）。
+ * 移动端侧栏为播放窗口下方的常驻区块（始终可见、可滚动）；桌面端为右侧 sticky 侧栏。
  */
 export default function LivePage() {
   return (
@@ -50,8 +51,6 @@ function LiveContent() {
   const customImageProxy = useAppStore((s) => s.customImageProxy);
   const { verified } = useAuth();
   const [copied, setCopied] = useState(false);
-  // 移动端频道抽屉开合
-  const [listOpen, setListOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   /** 侧栏上报的筛选排序结果（键盘换台沿此列表顺序）；ref 存储，不触发重渲染 */
   const filteredRef = useRef<LiveChannelItem[]>([]);
@@ -78,8 +77,7 @@ function LiveContent() {
   });
 
   const { channels, groups, failedCount } = useMemo(() => {
-    const list: LiveChannelItem[] = [];
-    const seen = new Set<string>();
+    const merged: LiveChannelItem[] = [];
     let failed = 0;
     for (const { source, result } of playlistsQuery.data ?? []) {
       if (result.status !== 'fulfilled') {
@@ -87,11 +85,13 @@ function LiveContent() {
         continue;
       }
       for (const c of result.value.channels) {
-        if (seen.has(c.url)) continue;
-        seen.add(c.url);
-        list.push({ ...c, epg: source.epg, sourceUrl: source.url });
+        merged.push({ ...c, epg: source.epg, sourceUrl: source.url });
       }
     }
+    // 跨源去重：同一频道（tvg-id 相同或仅清晰度后缀不同；无 tvg-id 时同名）只保留先出现的一个，
+    // 被合并的同键 URL 挂到该频道的 mirrors（备用线路）——主线路失效时播放器自动切换，
+    // 避免「去重后点开的频道已失效、却看不到其它源的可用镜像」（实测保留 URL 约 1/3 不可播）。
+    const list = dedupeLiveChannelsWithMirrors(merged);
     const groups = [...new Set(list.map((c) => c.group).filter((g): g is string => Boolean(g)))].sort(
       (a, b) => a.localeCompare(b, 'zh')
     );
@@ -197,8 +197,6 @@ function LiveContent() {
   const handleSelect = useCallback(
     (c: LiveChannelItem) => {
       selectChannel(c);
-      // 移动端抽屉：选中即收起
-      setListOpen(false);
     },
     [selectChannel]
   );
@@ -229,6 +227,7 @@ function LiveContent() {
                 <LivePlayer
                   url={currentUrl}
                   title={currentChannel?.name || '直播'}
+                  mirrors={currentChannel?.mirrors}
                   onPrevChannel={goPrevChannel}
                   onNextChannel={goNextChannel}
                 />
@@ -387,36 +386,18 @@ function LiveContent() {
             )}
           </div>
 
-          {/* 移动端抽屉遮罩 */}
-          {listOpen && (
-            <div
-              className="fixed inset-0 z-30 bg-black/50 lg:hidden"
-              aria-hidden="true"
-              onClick={() => setListOpen(false)}
-            />
-          )}
-
-          {/* 侧栏：桌面常驻 sticky；移动端底部抽屉 */}
+          {/* 侧栏：桌面端右侧 sticky；移动端为播放窗口下方常驻区块（始终可见、可滚动） */}
           <aside
             className={cn(
-              'bg-surface-raised border border-line flex-col overflow-hidden',
-              'fixed inset-x-0 bottom-0 z-40 h-[75vh] rounded-t-2xl shadow-2xl',
-              listOpen ? 'flex' : 'hidden',
+              'bg-surface-raised border border-line flex flex-col overflow-hidden',
+              'h-[60vh]',
               'lg:sticky lg:top-20 lg:flex lg:h-[calc(100vh-6.5rem)] lg:rounded-xl lg:shadow-none'
             )}
           >
-            {/* 抽屉把手栏（仅移动端） */}
-            <div className="flex items-center justify-between px-3 pt-3 pb-1 shrink-0 lg:hidden">
+            {/* 频道列表标题栏（移动端/桌面端均显示） */}
+            <div className="flex items-center justify-between px-3 pt-3 pb-1 shrink-0">
               <span className="text-sm font-semibold text-content">频道列表</span>
-              <button
-                className="rounded-md p-1.5 text-muted hover:text-content hover:bg-hover transition-colors"
-                aria-label="关闭频道列表"
-                onClick={() => setListOpen(false)}
-              >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
+              <span className="text-xs text-faint">{channels.length} 个频道</span>
             </div>
             <div className="flex-1 min-h-0 flex flex-col">
               {playlistsQuery.isLoading && channels.length === 0 ? (
@@ -444,24 +425,6 @@ function LiveContent() {
             </div>
           </aside>
         </div>
-
-        {/* 移动端呼出频道列表的悬浮按钮 */}
-        {!listOpen && channels.length > 0 && (
-          <button
-            className="fixed bottom-4 right-4 z-30 flex items-center gap-1.5 rounded-full bg-accent px-4 py-2.5 text-sm text-on-accent shadow-lg lg:hidden"
-            onClick={() => setListOpen(true)}
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M4 6h16M4 12h16M4 18h16"
-              />
-            </svg>
-            频道
-          </button>
-        )}
       </main>
     </div>
   );

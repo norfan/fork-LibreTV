@@ -1,5 +1,12 @@
-/** 服务端上游请求工具：超时、重试、安全跳转、JSON 解析 */
+/** 服务端上游请求工具：超时、重试、安全跳转、JSON 解析
+ *
+ * 双轨：
+ * - 桌面/Web（Node/浏览器）：请求直接发往上游（或同源 /api 代理）；
+ * - Android 原生壳：无 Node 运行时，请求经本地代理插件发出
+ *   （proxyUrl 改写 + OkHttp 转发 + 原生 CORS/防盗链豁免）。
+ */
 
+import { IS_NATIVE_APP, proxyUrl } from './native-env';
 import { checkLiveUrlAllowed, checkUpstreamAllowed } from './ssrf';
 
 export interface FetchOptions extends RequestInit {
@@ -19,6 +26,20 @@ export interface FetchOptions extends RequestInit {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECT_HOPS = 5;
+
+/** 默认浏览器 UA：部分上游（如 fanmingming、112114 等直播/EPG 源）会拒绝 Node 默认 UA */
+const DEFAULT_UA =
+  process.env.USER_AGENT ||
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+
+/** 为未显式设置 UA 的上游请求注入浏览器 UA（不覆盖调用方已指定的 headers） */
+function withDefaultUserAgent(init: RequestInit): RequestInit {
+  const headers = new Headers(init.headers);
+  if (!headers.has('user-agent')) {
+    headers.set('user-agent', DEFAULT_UA);
+  }
+  return { ...init, headers };
+}
 
 export interface FetchResult {
   res: Response;
@@ -41,6 +62,12 @@ export interface SafeRedirectOptions {
   headerTimeoutMs?: number;
 }
 
+/** 单跳地址校验：原生壳模式下由本地代理层负责（协议/host 白名单），此处放行 */
+async function checkUrlAllowed(url: string, allowPrivate: boolean): Promise<{ ok: boolean; reason?: string }> {
+  if (IS_NATIVE_APP) return { ok: true };
+  return allowPrivate ? checkLiveUrlAllowed(url) : checkUpstreamAllowed(url);
+}
+
 /**
  * 手动逐跳跟随重定向，每一跳重新执行 SSRF 校验。
  * 不能用 redirect:'follow'——预检之后 fetch 自动跟随的 3xx 可把请求
@@ -60,9 +87,7 @@ export async function fetchWithSafeRedirects(
     else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
   }
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    const verdict = allowPrivate
-      ? await checkLiveUrlAllowed(current)
-      : await checkUpstreamAllowed(current);
+    const verdict = await checkUrlAllowed(current, allowPrivate);
     if (!verdict.ok) {
       throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
     }
@@ -87,7 +112,10 @@ export async function fetchUpstream(url: string, options: FetchOptions = {}): Pr
 
 /** 同 fetchUpstream，额外返回重定向后的最终 URL */
 export async function fetchUpstreamWithMeta(url: string, options: FetchOptions = {}): Promise<FetchResult> {
-  const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...init } = options;
+  const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...rawInit } = options;
+  const init = withDefaultUserAgent(rawInit);
+  // 原生壳：请求经本地代理发出（免 CORS、原生层跟随重定向、代理层有防盗链头）
+  const effectiveUrl = IS_NATIVE_APP ? proxyUrl(url) : url;
   // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = init.signal
@@ -96,16 +124,17 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      if (!safeRedirects) {
-        const res = await fetch(url, {
+      if (!safeRedirects || IS_NATIVE_APP) {
+        // 原生模式：OkHttp 自动跟随重定向，finalUrl 以上游原始地址参与相对地址解析
+        const res = await fetch(effectiveUrl, {
           ...init,
           signal,
           redirect: init.redirect ?? 'follow',
         });
-        return { res, finalUrl: res.url || url };
+        return { res, finalUrl: url };
       }
       // 手动逐跳跟随，每一跳重新过 SSRF 校验
-      return await fetchWithSafeRedirects(url, { ...init, signal }, { allowPrivate });
+      return await fetchWithSafeRedirects(effectiveUrl, { ...init, signal }, { allowPrivate });
     } catch (err) {
       lastError = err;
     }

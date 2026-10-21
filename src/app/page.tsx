@@ -11,7 +11,7 @@ import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled 
 import { api } from '@/lib/client-api';
 import type { SearchResultItem, SourceSearchOutcome } from '@/lib/types';
 import { SearchHistoryDropdown, useSearchHistory } from '@/components/search-history';
-import { cn, formatDisableTtl, validateSourceUrl } from '@/lib/utils';
+import { cn, formatDisableTtl, validateSourceUrl, sanitizeSearchQuery } from '@/lib/utils';
 import { useToast } from '@/components/toast';
 import { EmptyState } from '@/components/states';
 import { Icon } from '@/components/icon';
@@ -23,6 +23,10 @@ import { SiteFooter } from '@/components/site-footer';
  */
 /** 搜索结果分批渲染的批大小：一次挂载上千张卡片会明显掉帧 */
 const RESULT_PAGE_SIZE = 60;
+
+/** 短剧类型名识别：Apple CMS 采集站常见标记（含网络短剧 / 微短剧 / 微剧等变体） */
+const SHORT_DRAMA_RE = /短剧|微剧/i;
+const isShortDrama = (typeName?: string) => !!typeName && SHORT_DRAMA_RE.test(typeName);
 
 export default function HomePage() {
   return (
@@ -47,9 +51,13 @@ function HomeContent() {
   const subscriptions = useAppStore((s) => s.subscriptions);
   const [input, setInput] = useState(urlQuery);
   const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
+  /** 只看短剧：按 type_name 过滤现有源的结果 */
+  const [shortDramaOnly, setShortDramaOnly] = useState(false);
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
   const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
+  /** 中文输入法组合输入进行中：期间不回写受控值，避免把拼音候选重置、导致「打不进字」 */
+  const isComposingRef = useRef(false);
 
   // URL 驱动搜索：?s= 变化时回填输入框
   useEffect(() => {
@@ -120,7 +128,7 @@ function HomeContent() {
   const searchHistory = useSearchHistory(input);
 
   const runSearch = (q: string) => {
-    const query = q.trim().slice(0, 100);
+    const query = sanitizeSearchQuery(q);
     if (!query) {
       toast('请输入搜索内容', 'info');
       inputRef.current?.focus();
@@ -157,11 +165,16 @@ function HomeContent() {
       .map((o) => ({ sourceKey: o.sourceKey, error: o.error || '请求失败', timedOut: o.timedOut }));
   // 跨源同名聚合：同名影片合并为一张卡片，展开后可选择具体来源
   const groups = useMemo(() => aggregateResults(list), [list]);
+  // 短剧模式：按聚合组里的 type_name 过滤（同一聚合组内的条目 type_name 通常一致）
+  const filteredGroups = useMemo(
+    () => (shortDramaOnly ? groups.filter((g) => isShortDrama(g.typeName)) : groups),
+    [groups, shortDramaOnly]
+  );
 
-  // 分批渲染：新一次搜索（groups 变化）时重置回首批
+  // 分批渲染：新一次搜索或切换筛选时重置回首批
   const [visibleCount, setVisibleCount] = useState(RESULT_PAGE_SIZE);
-  const visibleGroups = useMemo(() => groups.slice(0, visibleCount), [groups, visibleCount]);
-  useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [groups]);
+  const visibleGroups = useMemo(() => filteredGroups.slice(0, visibleCount), [filteredGroups, visibleCount]);
+  useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [filteredGroups]);
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -220,7 +233,16 @@ function HomeContent() {
                   value={input}
                   maxLength={100}
                   onChange={(e) => {
-                    setInput(e.target.value);
+                    // 组合输入（中文/日文等输入法上屏过程）期间不回写，避免重置候选框导致无法输入
+                    if (!isComposingRef.current) setInput(e.target.value);
+                    searchHistory.resetActive();
+                  }}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={(e) => {
+                    isComposingRef.current = false;
+                    setInput((e.currentTarget as HTMLInputElement).value);
                     searchHistory.resetActive();
                   }}
                   onFocus={searchHistory.onFocus}
@@ -277,14 +299,26 @@ function HomeContent() {
                 onClearAll={searchHistory.clearAll}
               />
             )}
+
+            {/* 快速发现栏目：短剧栏目入口（Plan A） */}
+            {!urlQuery && (
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                <span className="text-xs text-faint">热门栏目：</span>
+                <QuickTag label="短剧" onClick={() => runSearch('短剧')} primary />
+                <QuickTag label="电影" onClick={() => runSearch('电影')} />
+                <QuickTag label="剧集" onClick={() => runSearch('电视剧')} />
+                <QuickTag label="动漫" onClick={() => runSearch('动漫')} />
+                <QuickTag label="综艺" onClick={() => runSearch('综艺')} />
+              </div>
+            )}
           </div>
         </section>
 
         {/* 搜索结果 */}
         {urlQuery && (
           <section aria-label="搜索结果" className="mb-10">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm text-muted">
+            <div className="flex items-center justify-between mb-3 gap-3">
+              <h2 className="text-sm text-muted min-w-0">
                 “<span className="text-content">{urlQuery}</span>” 的搜索结果
                 {isSearching ? (
                   <span className="text-faint">
@@ -293,20 +327,44 @@ function HomeContent() {
                 ) : (
                   searchQuery.data && (
                     <span className="text-faint">
-                      （{groups.length} 部影片 · {list.length} 条结果{failures.length > 0 && `，${failures.length} 个源失败`}）
+                      （{filteredGroups.length} 部影片 · {list.length} 条结果
+                      {shortDramaOnly && `，已启用短剧筛选`}
+                      {failures.length > 0 && `，${failures.length} 个源失败`}）
                     </span>
                   )
                 )}
               </h2>
+              <button
+                type="button"
+                onClick={() => setShortDramaOnly((v) => !v)}
+                className={cn(
+                  'shrink-0 px-2.5 py-1 rounded-full text-xs transition-colors whitespace-nowrap',
+                  shortDramaOnly ? 'bg-accent text-on-accent' : 'bg-chip text-muted hover:text-content hover:bg-hover'
+                )}
+                aria-pressed={shortDramaOnly}
+                title="仅显示 type_name 标记为短剧 / 网络短剧 / 微短剧的结果"
+              >
+                {shortDramaOnly ? '只看短剧 ✓' : '只看短剧'}
+              </button>
             </div>
 
             {failures.length > 0 && (
               <div className="mb-3 text-xs bg-chip rounded-lg px-3 py-2 flex flex-wrap gap-x-3 gap-y-1">
-                <span className="text-faint">{isSearching ? '以下源暂时无响应：' : '部分点播源请求失败：'}</span>
+                {failures.length >= selectedSources.length && selectedSources.length > 0 ? (
+                  <span className="text-warning">
+                    全部 {selectedSources.length} 个源连接失败，通常是设备网络无法访问这些资源站（如处于境外网络、被防火墙/运营商拦截，或 DNS 异常）。可先在「设置 → 数据源」里逐个测速，确认本机能否连通；或改用你自建/更可达的源。
+                  </span>
+                ) : (
+                  <span className="text-faint">{isSearching ? '以下源暂时无响应：' : '部分点播源请求失败：'}</span>
+                )}
                 {failures.map((f) => (
-                  <span key={f.sourceKey} className={f.timedOut ? 'text-warning' : 'text-faint'}>
+                  <span
+                    key={f.sourceKey}
+                    className={f.timedOut ? 'text-warning' : 'text-faint'}
+                    title={f.error}
+                  >
                     {f.timedOut ? '⏱' : '✗'} {sourceName(f.sourceKey)}
-                    {f.timedOut ? ' 超时' : ''}
+                    {f.error ? `：${f.error}` : f.timedOut ? ' 超时' : ''}
                   </span>
                 ))}
               </div>
@@ -328,7 +386,7 @@ function HomeContent() {
 
             {selectedSources.length === 0 ? (
               <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
-            ) : list.length > 0 ? (
+            ) : filteredGroups.length > 0 ? (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
                   {visibleGroups.map((group) => (
@@ -339,17 +397,24 @@ function HomeContent() {
                     />
                   ))}
                 </div>
-                {groups.length > visibleCount && (
+                {filteredGroups.length > visibleCount && (
                   <div className="flex justify-center mt-4">
                     <button
                       className="btn-ghost btn-sm"
                       onClick={() => setVisibleCount((v) => v + RESULT_PAGE_SIZE)}
                     >
-                      加载更多（还有 {groups.length - visibleCount} 部）
+                      加载更多（还有 {filteredGroups.length - visibleCount} 部）
                     </button>
                   </div>
                 )}
               </>
+            ) : list.length > 0 ? (
+              <EmptyState
+                icon="search"
+                title="未找到短剧类内容"
+                description="当前结果里没有标记为短剧 / 网络短剧 / 微短剧的条目，可关闭「只看短剧」筛选"
+                className="!py-16"
+              />
             ) : isSearching ? (
               <ResultsSkeleton />
             ) : (
@@ -378,6 +443,24 @@ function HomeContent() {
 
       <DetailModal item={detailItem} onClose={() => setDetailItem(null)} />
     </div>
+  );
+}
+
+/** 首页快速栏目：点击后按该关键词搜索 */
+function QuickTag({ label, onClick, primary }: { label: string; onClick: () => void; primary?: boolean }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        'px-3 py-1.5 rounded-full text-xs transition-colors border',
+        primary
+          ? 'bg-accent/15 text-accent border-accent/40 hover:bg-accent/25'
+          : 'bg-chip text-muted border-line hover:text-content hover:bg-hover'
+      )}
+    >
+      {label}
+    </button>
   );
 }
 

@@ -1,5 +1,3 @@
-import dns from 'node:dns/promises';
-
 /** 去掉 URL.hostname 对 IPv6 附加的方括号（"[::1]" → "::1"） */
 function stripBrackets(host: string): string {
   return host.trim().replace(/^\[+|\]+$/g, '');
@@ -36,6 +34,17 @@ export function isPrivateIP(ip: string): boolean {
 
 const BLOCKED_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1']);
 
+let dnsModule: typeof import('node:dns/promises') | null = null;
+
+/** 懒加载 node:dns/promises；客户端 bundle 不会静态打包该内置模块 */
+async function getDns(): Promise<typeof import('node:dns/promises')> {
+  if (dnsModule) return dnsModule;
+  // webpackIgnore 确保客户端构建忽略这条 import；该函数只在服务端执行
+  //（客户端由 IS_NATIVE_APP 在 fetch-utils 中短路，不会调用到 DNS 校验）。
+  dnsModule = await import(/* webpackIgnore: true */ 'node:dns/promises');
+  return dnsModule;
+}
+
 /** URL 字面量校验：协议白名单 + 主机名/字面量 IP 黑名单 */
 export function isValidProxyUrl(urlString: string): boolean {
   try {
@@ -59,6 +68,7 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
       return isPrivateIP(hostname);
     }
+    const dns = await getDns();
     const result = await dns.lookup(hostname, { all: true });
     return result.some((r) => isPrivateIP(r.address));
   } catch {

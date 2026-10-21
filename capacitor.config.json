@@ -1,0 +1,15 @@
+{
+  "appId": "com.libretv.app",
+  "appName": "LibreTV",
+  "webDir": "out",
+  "server": {
+    "androidScheme": "http",
+    "hostname": "localhost",
+    "cleartextMode": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  }
+}

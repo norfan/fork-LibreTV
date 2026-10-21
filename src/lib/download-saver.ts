@@ -1,5 +1,7 @@
 /**
  * 下载文件的保存目标：
+ * - 桌面端（Electron）：主进程桥接把分片流式直写**默认下载目录**
+ *   （安装目录下 download/，无弹窗；不可写时回退 userData/download）；
  * - Chromium（Edge/Chrome）：showSaveFilePicker 边下边写盘（FS Access API），
  *   必须在**用户手势内**调用（点击处理器的同步栈中）；
  * - 其余环境：内存聚合为 Blob 后触发浏览器下载（>500MB 时让用户确认）。
@@ -11,6 +13,8 @@
 export interface SaveTarget {
   /** 'fs' = 磁盘直写；'memory' = 内存聚合 */
   kind: 'fs' | 'memory';
+  /** 磁盘直写时的最终落盘绝对路径（桌面端/FS Access 可提供；用于下载完成后向用户展示） */
+  path?: string;
   write(data: Uint8Array): Promise<void>;
   close(): Promise<void>;
   abort(): Promise<void>;
@@ -21,6 +25,10 @@ export function supportsFileSystemAccess(): boolean {
 }
 
 export function detectSavingCapability(): 'fs-access' | 'memory' {
+  // 桌面端（Electron 预加载注入 window.libretv.isDesktop）：走主进程直写桥接，等同磁盘直写
+  if (typeof window !== 'undefined' && (window as unknown as { libretv?: { isDesktop?: boolean } }).libretv?.isDesktop) {
+    return 'fs-access';
+  }
   return supportsFileSystemAccess() ? 'fs-access' : 'memory';
 }
 
@@ -70,11 +78,63 @@ function memoryTarget(filename: string, confirmOverBytes = 500 * 1024 * 1024): S
 }
 
 /**
+ * 桌面端：按指定路径打开流式直写目标（默认目录新建 / 刷新恢复复用同一路径）。
+ * abort 时关闭句柄并删除残file；close 之后绝不再删（防“完成瞬间取消误删成品”竞态）。
+ */
+export async function openDesktopWriteTarget(filePath: string): Promise<SaveTarget> {
+  const libretv = (window as unknown as {
+    libretv: {
+      openFile: (path: string) => Promise<string>;
+      writeFile: (id: string, data: Uint8Array) => Promise<boolean>;
+      closeFile: (id: string) => Promise<boolean>;
+      deleteFile: (path: string) => Promise<{ ok?: boolean; error?: string }>;
+    };
+  }).libretv;
+  if (!libretv || typeof libretv.openFile !== 'function') {
+    throw new Error('桌面端保存桥接未就绪，请重启应用后重试');
+  }
+  const fhId = await libretv.openFile(filePath);
+  let finished = false;
+  return {
+    kind: 'fs',
+    path: filePath,
+    async write(data) {
+      if (finished) throw new Error('保存已结束，无法继续写入');
+      await libretv.writeFile(fhId, data);
+    },
+    async close() {
+      if (finished) return;
+      finished = true;
+      await libretv.closeFile(fhId);
+    },
+    async abort() {
+      if (finished) return;
+      finished = true;
+      try { await libretv.closeFile(fhId); } catch { /* 忽略 */ }
+      try { await libretv.deleteFile(filePath); } catch { /* 忽略 */ }
+    },
+  };
+}
+
+/**
  * 选择保存目标并打开写入流。showSaveFilePicker 必须在用户手势内调用，
  * 因此本函数应在点击处理器里被 await（调用方负责）。
  * 用户取消文件选择器时抛出 UserCancelledError。
+ *
+ * @param preferredPath 桌面端恢复下载时传入已记录的保存路径（复用同一文件，不弹窗也不生成新文件名）
  */
-export async function pickSaveTarget(filename: string, estimatedBytes?: number): Promise<SaveTarget> {
+export async function pickSaveTarget(filename: string, estimatedBytes?: number, preferredPath?: string): Promise<SaveTarget> {
+  // 桌面端（Electron）：经主进程桥接把分片流式直写默认下载目录（安装目录下 download/，无弹窗）
+  const desktop = typeof window !== 'undefined' && (window as unknown as { libretv?: { isDesktop?: boolean } }).libretv?.isDesktop;
+  if (desktop) {
+    const filePath =
+      preferredPath ||
+      (await (window as unknown as {
+        libretv: { defaultSavePath: (name: string) => Promise<string> };
+      }).libretv.defaultSavePath(filename));
+    return openDesktopWriteTarget(filePath);
+  }
+
   if (supportsFileSystemAccess()) {
     try {
       // Safari 会暴露 showSaveFilePicker 之外的旧实现；直接 try/catch 兜底

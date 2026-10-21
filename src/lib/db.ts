@@ -68,6 +68,8 @@ export interface DownloadTaskEntry {
   errorNum: number;
   createdAt: number;
   updatedAt: number;
+  /** 磁盘直写时的最终保存路径（桌面端/FS Access）；完成后向用户展示，解决"不知下载到哪" */
+  savedPath?: string;
 }
 
 export const db = new Dexie('libretv') as Dexie & {

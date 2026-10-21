@@ -6,14 +6,41 @@
  * 从根本上修复旧版「重写分片丢失鉴权参数导致 401」的问题。
  */
 
+import { IS_NATIVE_APP, LOCAL_PROXY_BASE, proxyUrl } from './native-env';
+
 /** 点播代理地址（查询串形式，路径形式会被 EdgeOne 等网关的 URL 归一化破坏，见 proxy-handlers.ts） */
 export const PROXY_BASE = '/api/proxy?url=';
 /** 直播流代理地址（查询串形式） */
 export const LIVE_STREAM_BASE = '/api/live/stream?url=';
 
-/** URI 已是本站代理地址（新旧两种形式：/api/proxy/…、/api/proxy?url=…、/api/live/stream/…、/api/live/stream?url=…）时不再二次改写 */
+/**
+ * 点播代理地址（按环境）：
+ * - 桌面/Web：同源 /api/proxy?url=（Next.js 服务端代理）；
+ * - Android 原生壳：本地代理 127.0.0.1:8964（无 Node 服务端）。
+ */
+export function proxyBaseFor(url: string): string {
+  if (IS_NATIVE_APP) return proxyUrl(url);
+  return PROXY_BASE + encodeURIComponent(url);
+}
+
+/**
+ * 直播流代理地址（按环境）：桌面同源 /api/live/stream?url=，原生壳本地 /live/stream。
+ */
+export function liveStreamBaseFor(url: string): string {
+  if (IS_NATIVE_APP) return `${LOCAL_PROXY_BASE}/live/stream?url=${encodeURIComponent(url)}`;
+  return LIVE_STREAM_BASE + encodeURIComponent(url);
+}
+
+/**
+ * URI 已是本站代理地址（新旧两种形式：/api/proxy/…、/api/proxy?url=…、
+ * /api/live/stream/…、/api/live/stream?url=…、本地代理 127.0.0.1:8964/…）时不再二次改写。
+ */
 export function isProxiedUri(uri: string): boolean {
-  return uri.startsWith('/api/proxy') || uri.startsWith('/api/live/stream');
+  return (
+    uri.startsWith('/api/proxy') ||
+    uri.startsWith('/api/live/stream') ||
+    uri.startsWith(`${LOCAL_PROXY_BASE}/`)
+  );
 }
 
 /**

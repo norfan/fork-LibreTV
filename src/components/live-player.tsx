@@ -4,6 +4,11 @@ import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 import { Spinner } from './states';
+import { api } from '@/lib/client-api';
+import { orderLiveCandidates } from '@/lib/live-channel-dedup';
+import { LIVE_PROBE_TTL_MS, useAppStore } from '@/lib/store';
+import { IS_NATIVE_APP } from '@/lib/native-env';
+import { liveStreamBaseFor } from '@/lib/m3u8';
 
 /**
  * 直播播放器：与点播 player-shell 完全独立。
@@ -12,13 +17,53 @@ import { Spinner } from './states';
  * - 无扩展名的地址（如 /channel/xxx?token=...）默认按 HLS 处理，
  *   HLS 直连与代理均失败后**回退原生播放**一次（覆盖"内容是 MP4 却无 .m3u8 后缀"的源）；
  * - 每级直连失败自动切换到 /api/live/stream 代理通道重试一次；
+ * - **多线路自动切换**：主线路（mirrors 之外的 URL）失败时按备用线路依次重试，
+ *   候选顺序由已知探测结果排序（可播优先、主线路优先）；全部线路失败才报错；
+ * - **起播前并行预探**：对无新鲜探测结果的候选线路先并行探测（分片级、8s 截止），
+ *   可播线路排前起播——避免失效主线路串行干等起播超时导致「双击频道卡很久」；
  * - 直播态 UI：无进度条、无倍速、无截图、无连播。
  */
 
 /** 代理地址前缀（新旧形式 /api/live/stream/… 与 /api/live/stream?url=… 的共同前缀，用于防二次代理） */
 const STREAM_PROXY_PREFIX = '/api/live/stream';
-/** 代理地址（查询串形式：路径里的 %2F 会被 EdgeOne 等网关归一化，查询串不受影响） */
-const STREAM_PROXY_BASE = '/api/live/stream?url=';
+/** Android 原生壳：本地代理前缀（127.0.0.1:8964，含 m3u8 重写） */
+const NATIVE_STREAM_PROXY_PREFIX = 'http://127.0.0.1:8964/live/stream';
+
+/**
+ * 当前环境是否应把直播流走代理：
+ * - 桌面端（Electron）：同源 /api/live/stream（规避分片 CORS）；
+ * - Android 原生壳：本地代理（WebView 无 Node 服务端）；
+ * - 普通浏览器：直连（源站 CORS 允许时最优）。
+ */
+function shouldProxyStream(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (IS_NATIVE_APP) return true;
+  return (window as unknown as { libretv?: { isDesktop?: boolean } }).libretv?.isDesktop === true;
+}
+
+/** 直播流代理地址（按环境选择同源代理或本地代理） */
+function streamProxyOf(url: string): string {
+  return liveStreamBaseFor(url);
+}
+
+/** 是否已是代理地址（防二次代理） */
+function isStreamProxyUrl(url: string): boolean {
+  return url.startsWith(STREAM_PROXY_PREFIX) || url.startsWith(NATIVE_STREAM_PROXY_PREFIX);
+}
+
+/**
+ * 起播前并行预探的候选线路上限（主线路 + mirrors）。
+ * 实测频道 mirrors 一般 1~5 条；上限 8 兼顾病态多镜像源，服务端单批上限 50。
+ */
+const PREPROBE_MAX_URLS = 8;
+/**
+ * 预探客户端截止（ms）：服务端单条探测总预算 10s（manifest→variant→分片三级），
+ * 并行探测时最坏约 10s 齐步；截止后先用手头结果起播，剩余线路留给播放中按需切换。
+ */
+const PREPROBE_BUDGET_MS = 8000;
+/** 起播超时（单条候选）：由 15s 收紧到 8s——直播 manifest 通常数秒内可加载，
+ *  失效线路干等 15s 是「双击频道后卡很久」的主因；备用线路切换由 failCandidate 接管 */
+const START_TIMEOUT_MS = 8000;
 
 export function isFlvUrl(url: string): boolean {
   return /\.flv(\?|$)/i.test(url);
@@ -35,20 +80,18 @@ function engineOf(url: string): Engine {
   return 'hls';
 }
 
-function proxyUrl(url: string): string {
-  return STREAM_PROXY_BASE + encodeURIComponent(url);
-}
-
 interface LivePlayerProps {
   /** 上游直播流地址（直连优先，失败自动走代理） */
   url: string;
   title: string;
+  /** 备用线路：跨源去重保留的同键 URL；主线路失效时自动依次切换 */
+  mirrors?: string[];
   /** 上一台/下一台：传入时注册为播放器控制条按钮（全屏内也可操作） */
   onPrevChannel?: () => void;
   onNextChannel?: () => void;
 }
 
-export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePlayerProps) {
+export function LivePlayer({ url, title, mirrors, onPrevChannel, onNextChannel }: LivePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
@@ -66,6 +109,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
   const [osdTitle, setOsdTitle] = useState('');
   const osdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // mirrors 用序列化键做依赖：数组引用变化但内容不变时不应重启播放
+  const mirrorsRef = useRef(mirrors);
+  mirrorsRef.current = mirrors;
+  const mirrorsKey = (mirrors ?? []).join('|');
 
   // url 变化即换台：显示频道名 2.5s
   useEffect(() => {
@@ -95,6 +143,15 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     let destroyed = false;
     /** 原生播放注册的 error 监听清理函数（切台/销毁时调用） */
     let nativeCleanup: (() => void) | null = null;
+    /** 当前播放器实例（候选线路切换时销毁重建） */
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let art: any = null;
+    /** 起播超时定时器（当前候选） */
+    let startTimer: ReturnType<typeof setTimeout> | null = null;
+    /** 起播前并行预探的 AbortController（切台/销毁时中断） */
+    let preprobeAbort: AbortController | null = null;
+    /** 线路切换中：防止多个失败回调并发触发连续切换 */
+    let switching = false;
 
     const cleanupEngines = () => {
       hlsRef.current?.destroy();
@@ -108,6 +165,48 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         try { nativeCleanup(); } catch { /* 忽略 */ }
         nativeCleanup = null;
       }
+    };
+
+    // 桌面端（Electron）：直播流统一走本站同源代理。
+    // iptv-org 等源的 manifest 常带 CORS 但分片不带，hls.js 直连会在分片阶段静默重试
+    // 乃至超时失败（fragLoadError 多为非 fatal，不触发代理回退）；改由服务端
+    // /api/live/stream 代理拉取分片（无 CORS 限制），从首屏即稳定起播。
+    const desktop = shouldProxyStream();
+
+    // 候选线路：主 URL + 备用线路（mirrors），按已知探测结果排序——
+    // 可播的排前、已知不可播的排后、未探测的居中；主线路在同类中保持优先。
+    // 内置多源场景下首选项常已失效而备用镜像可播（实测约 1/3），排序 + 切换双管齐下。
+    const rawCandidates = orderLiveCandidates(
+      [url, ...(mirrorsRef.current ?? [])],
+      (u) => {
+        const e = useAppStore.getState().liveProbeResults[u];
+        return e && Date.now() - e.timestamp < LIVE_PROBE_TTL_MS ? { ok: e.ok } : undefined;
+      }
+    );
+    const candidates = rawCandidates.map((u) => (desktop ? streamProxyOf(u) : u));
+    let candidateIdx = 0;
+
+    /** 当前候选失败：还有备用线路则切换，否则报错 */
+    const failCandidate = (reason: string) => {
+      if (disposed || destroyed || switching) return;
+      if (candidateIdx + 1 >= candidates.length) {
+        setError(
+          candidates.length > 1
+            ? `直播流加载失败（${reason}），该频道 ${candidates.length} 条线路均不可用，请尝试其他频道`
+            : `直播流加载失败（${reason}），可能该频道已失效，请尝试其他频道`
+        );
+        return;
+      }
+      switching = true;
+      candidateIdx += 1;
+      const nth = candidateIdx + 1;
+      showHint(`线路不可用，切换线路 ${nth}/${candidates.length}...`);
+      // 稍候再切换：让提示可见，同时给当前引擎留出销毁时间
+      setTimeout(() => {
+        if (disposed || destroyed) return;
+        switching = false;
+        startCandidate(candidateIdx);
+      }, 400);
     };
 
     /**
@@ -126,12 +225,12 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         video.removeEventListener('error', onError);
         nativeCleanup = null;
         if (disposed || destroyed) return;
-        if (allowProxyFallback && !mediaUrl.startsWith(STREAM_PROXY_PREFIX)) {
+        if (allowProxyFallback && !isStreamProxyUrl(mediaUrl)) {
           showHint('直连失败，改用代理重试...');
-          setupNative(video, proxyUrl(url), false, failMessage);
+          setupNative(video, streamProxyOf(rawCandidates[candidateIdx]), false, failMessage);
           return;
         }
-        setError(failMessage || '该地址不是可播放的直播流（内容可能是文件或错误提示）');
+        failCandidate(failMessage || '该地址不是可播放的直播流（内容可能是文件或错误提示）');
       };
       video.addEventListener('error', onError);
       nativeCleanup = () => video.removeEventListener('error', onError);
@@ -153,8 +252,10 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         backBufferLength: 30,
         maxBufferLength: 20,
         maxMaxBufferLength: 40,
-        manifestLoadingMaxRetry: 2,
-        manifestLoadingRetryDelay: 1000,
+        // manifest 重试收紧（1 次 / 500ms）：失效线路的干等是切换卡顿的来源之一，
+        // 起播前已有并行预探兜底线路选择，此处快速失败交予 failCandidate 切换
+        manifestLoadingMaxRetry: 1,
+        manifestLoadingRetryDelay: 500,
         fragLoadingMaxRetry: 4,
         fragLoadingRetryDelay: 800,
       };
@@ -185,30 +286,30 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
             hls.recoverMediaError();
             return;
           }
-          setError('直播流解码失败，可能该频道编码不受当前浏览器支持，请尝试其他频道');
+          failCandidate('直播流解码失败，可能该频道编码不受当前浏览器支持');
           return;
         }
         if (!playbackStarted) {
           if (
             stage === 'direct' &&
-            !mediaUrl.startsWith(STREAM_PROXY_PREFIX) &&
+            !isStreamProxyUrl(mediaUrl) &&
             (data.details === 'manifestLoadError' || data.type === Hls.ErrorTypes.NETWORK_ERROR)
           ) {
             showHint('直连失败，改用代理重试...');
             // 直播 manifest 重写需要本站前缀，交给代理通道
-            setupHls(video, proxyUrl(url), 'proxy');
+            setupHls(video, streamProxyOf(rawCandidates[candidateIdx]), 'proxy');
             return;
           }
           // HLS 直连与代理均失败：可能是"无 .m3u8 后缀但内容是 MP4"的源，回退原生播放
           showHint('HLS 解析失败，尝试原生播放...');
-          setupNative(video, url, true, `直播流加载失败${codeHint}，可能该频道已失效，请尝试其他频道`);
+          setupNative(video, candidates[candidateIdx], !desktop, `直播流加载失败${codeHint}`);
           return;
         }
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          // 播放中网络抖动：尝试恢复拉流；连续失败达到阈值则报错退出
+          // 播放中网络抖动：尝试恢复拉流；连续失败达到阈值则切换线路
           liveNetRetryCount++;
           if (liveNetRetryCount > 5) {
-            setError(`直播流中断${codeHint}，该源可能已失效，请尝试其他频道`);
+            failCandidate(`直播流中断${codeHint}，该源可能已失效`);
             return;
           }
           hls.startLoad();
@@ -227,12 +328,12 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       try {
         Mpegts = (await import('mpegts.js')).default;
       } catch {
-        setError('FLV 播放模块加载失败，请检查网络后重试');
+        failCandidate('FLV 播放模块加载失败，请检查网络后重试');
         return;
       }
       if (disposed || destroyed) return;
       if (!Mpegts.getFeatureList().mseLivePlayback) {
-        setError('当前浏览器不支持 FLV 直播播放');
+        failCandidate('当前浏览器不支持 FLV 直播播放');
         return;
       }
       const player = Mpegts.createPlayer(
@@ -254,18 +355,17 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       player.load();
       player.on(Mpegts.Events.ERROR, (errType: string) => {
         if (disposed || destroyed) return;
-        if (!playbackStarted && allowProxyFallback && !mediaUrl.startsWith(STREAM_PROXY_PREFIX)) {
+        if (!playbackStarted && allowProxyFallback && !isStreamProxyUrl(mediaUrl)) {
           showHint('直连失败，改用代理重试...');
-          void setupFlv(video, proxyUrl(url), false);
+          void setupFlv(video, streamProxyOf(rawCandidates[candidateIdx]), false);
           return;
         }
-        setError(`直播流加载失败（${errType}），请尝试其他频道`);
+        failCandidate(`直播流加载失败（${errType}）`);
       });
       player.play().catch(() => {});
     };
 
-    const engine = engineOf(url);
-    // 上一台/下一台：注册到播放器控制条（普通态与全屏均可见），未传不显示
+    /** 上一台/下一台：注册到播放器控制条（普通态与全屏均可见），未传不显示 */
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const controls: any[] = [];
     const channelBtnSvg = (path: string) =>
@@ -290,86 +390,176 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         click: () => onNextChannel(),
       });
     }
-    const art = new Artplayer({
-      container: containerRef.current,
-      url,
-      // 原生容器统一用 'mp4'（仅用于选择处理函数，实际容器由浏览器嗅探）
-      type: engine === 'flv' ? 'flv' : engine === 'native' ? 'mp4' : 'm3u8',
-      volume: 0.9,
-      autoplay: true,
-      // —— 直播态：关闭点播专属能力 ——
-      pip: true,
-      screenshot: false,
-      setting: false,
-      playbackRate: false,
-      aspectRatio: false,
-      fullscreen: true,
-      fullscreenWeb: true,
-      miniProgressBar: false,
-      hotkey: false,
-      mutex: true,
-      backdrop: true,
-      playsInline: true,
-      airplay: true,
-      theme: '#2563eb',
-      controls,
-      lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
-      moreVideoAttr: { playsInline: true },
-      customType: {
-        m3u8: (video: HTMLVideoElement) => {
-          setupHls(video, url, 'direct');
-        },
-        flv: (video: HTMLVideoElement) => {
-          void setupFlv(video, url, true);
-        },
-        mp4: (video: HTMLVideoElement) => {
-          setupNative(video, url, true);
-        },
-      },
-    });
-    artRef.current = art;
-    art.on('video:loadedmetadata', () => {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (art as any).title = title;
-      } catch { /* 忽略 */ }
-    });
-    art.on('video:playing', () => {
-      playbackStarted = true;
-      setLoading(false);
-      setShowPoster(false);
-      setError('');
-    });
-    art.on('video:error', () => {
-      // mpegts 走自身 ERROR 事件；这里兜底其它未知错误
-      if (!mpegtsRef.current) setError('视频播放失败，请尝试其他频道');
-    });
-    art.on('ready', () => {
-      // 直播隐藏进度条（ArtPlayer 无原生 isLive 开关）
-      try {
-        const progress = art.controls?.progress as HTMLElement | undefined;
-        if (progress) progress.style.display = 'none';
-      } catch { /* 忽略 */ }
-    });
 
-    // 15s 内未起播则提示
-    const startTimer = setTimeout(() => {
-      if (!playbackStarted && !disposed && !destroyed) {
-        setError('频道加载超时，可能该源已失效，请尝试其他频道');
+    /** 启动指定候选线路（销毁旧实例后重建；引擎按该候选的扩展名重新判定） */
+    const startCandidate = (idx: number) => {
+      if (disposed || destroyed || !containerRef.current) return;
+      const raw = rawCandidates[idx];
+      const mediaUrl = candidates[idx];
+      const engine = engineOf(raw);
+      playbackStarted = false;
+      setLoading(true);
+      setShowPoster(true);
+      if (startTimer) clearTimeout(startTimer);
+      // 销毁上一任播放器实例（ArtPlayer 会清理自身 DOM）
+      if (art) {
+        try { art.destroy(); } catch { /* 忽略 */ }
+        art = null;
       }
-    }, 15000);
+      cleanupEngines();
+      const instance = new Artplayer({
+        container: containerRef.current,
+        url: raw,
+        // 原生容器统一用 'mp4'（仅用于选择处理函数，实际容器由浏览器嗅探）
+        type: engine === 'flv' ? 'flv' : engine === 'native' ? 'mp4' : 'm3u8',
+        volume: 0.9,
+        autoplay: true,
+        // —— 直播态：关闭点播专属能力 ——
+        pip: true,
+        screenshot: false,
+        setting: false,
+        playbackRate: false,
+        aspectRatio: false,
+        fullscreen: true,
+        fullscreenWeb: true,
+        miniProgressBar: false,
+        hotkey: false,
+        mutex: true,
+        backdrop: true,
+        playsInline: true,
+        airplay: true,
+        theme: '#2563eb',
+        controls,
+        lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
+        moreVideoAttr: { playsInline: true },
+        customType: {
+          m3u8: (video: HTMLVideoElement) => {
+            setupHls(video, mediaUrl, desktop ? 'proxy' : 'direct');
+          },
+          flv: (video: HTMLVideoElement) => {
+            void setupFlv(video, mediaUrl, !desktop);
+          },
+          mp4: (video: HTMLVideoElement) => {
+            setupNative(video, mediaUrl, !desktop);
+          },
+        },
+      });
+      art = instance;
+      artRef.current = instance;
+      instance.on('video:loadedmetadata', () => {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (instance as any).title = title;
+        } catch { /* 忽略 */ }
+      });
+      instance.on('video:playing', () => {
+        playbackStarted = true;
+        setLoading(false);
+        setShowPoster(false);
+        setError('');
+      });
+      instance.on('video:error', () => {
+        // mpegts 走自身 ERROR 事件；这里兜底其它未知错误
+        if (!mpegtsRef.current) failCandidate('视频播放失败');
+      });
+      instance.on('ready', () => {
+        // 直播隐藏进度条（ArtPlayer 无原生 isLive 开关）
+        try {
+          const progress = instance.controls?.progress as HTMLElement | undefined;
+          if (progress) progress.style.display = 'none';
+        } catch { /* 忽略 */ }
+      });
+
+      // 起播超时：还有备用线路则切换，否则报错
+      startTimer = setTimeout(() => {
+        if (!playbackStarted && !disposed && !destroyed) {
+          failCandidate('频道加载超时');
+        }
+      }, START_TIMEOUT_MS);
+    };
+
+    /**
+     * 起播入口：先并行预探候选线路，再起播。
+     *
+     * 背景（实测）：内置多源去重后，保留 URL 约 1/3 已失效；早期版本按
+     * 「主线路 → 备用 1 → 备用 2 …」串行重试，每条等满起播超时才切换，
+     * 用户双击一个主线路失效的频道要黑屏干等 30s~90s（观感即「无响应卡很久」）。
+     *
+     * 现在：对没有新鲜探测结果的候选线路做一次并行探测（服务端分片级，
+     * 单条 10s 预算、并行执行、30min 缓存），按「可播 → 未探测 → 不可播」
+     * 重排后起播第一条。列表页自动测活已覆盖的频道（store 有新鲜结果）
+     * 跳过预探直接起播，不增加感知延迟。
+     */
+    const boot = async () => {
+      const freshOf = (u: string) => {
+        const e = useAppStore.getState().liveProbeResults[u];
+        return e && Date.now() - e.timestamp < LIVE_PROBE_TTL_MS ? e : undefined;
+      };
+      const needProbe = [...new Set(rawCandidates)]
+        .filter((u) => !freshOf(u))
+        .slice(0, PREPROBE_MAX_URLS);
+      if (needProbe.length > 0) {
+        showHint(`正在检测可用线路（${needProbe.length} 条）...`);
+        preprobeAbort = new AbortController();
+        const timer = setTimeout(() => preprobeAbort?.abort(), PREPROBE_BUDGET_MS);
+        try {
+          await api.liveProbeStream(
+            needProbe,
+            (r) => {
+              // 切台后也写回 store：探测结果对列表绿点/后续排序有效（6h TTL）；
+              // 是否重排起播由下方的 disposed 检查决定
+              useAppStore.getState().setLiveProbeResults({
+                [r.url]: {
+                  ok: r.ok,
+                  ms: r.ms,
+                  level: r.level,
+                  error: r.error,
+                  codec: r.codec,
+                  timedOut: r.timedOut,
+                  kbps: r.kbps,
+                  timestamp: Date.now(),
+                },
+              });
+            },
+            preprobeAbort.signal
+          );
+        } catch {
+          // 预探超时/失败/被取消：不阻塞起播，用手头结果继续
+        } finally {
+          clearTimeout(timer);
+          preprobeAbort = null;
+        }
+        if (disposed || destroyed) return;
+        // 用最新探测结果重排候选（同页内 startCandidate 读取同一数组）
+        const reordered = orderLiveCandidates(
+          [url, ...(mirrorsRef.current ?? [])],
+          (u) => {
+            const e = freshOf(u);
+            return e ? { ok: e.ok } : undefined;
+          }
+        );
+        rawCandidates.splice(0, rawCandidates.length, ...reordered);
+        candidates.splice(0, candidates.length, ...reordered.map((u) => (desktop ? streamProxyOf(u) : u)));
+      }
+      startCandidate(0);
+    };
+    void boot();
 
     return () => {
       disposed = true;
-      clearTimeout(startTimer);
+      if (startTimer) clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+      if (preprobeAbort) preprobeAbort.abort();
       cleanupEngines();
-      art.destroy();
+      if (art) {
+        try { art.destroy(); } catch { /* 忽略 */ }
+        art = null;
+      }
       artRef.current = null;
       destroyed = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, retryNonce, onPrevChannel, onNextChannel]);
+  }, [url, mirrorsKey, retryNonce, onPrevChannel, onNextChannel]);
 
   return (
     <div className="relative w-full h-full">

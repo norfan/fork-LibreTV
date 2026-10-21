@@ -8,6 +8,8 @@ import { formatRelativeTime, hostnameOf, validateSourceUrl, cn } from '@/lib/uti
 import { SearchInput, SectionTitle, TestBadge, useSourceTests } from './settings-shared';
 import { EmptyState } from './states';
 import { Icon } from './icon';
+import { IS_NATIVE_APP } from '@/lib/native-env';
+import { fetchLivePlaylistRaw } from '@/lib/services/live-playlist-service';
 
 /**
  * 直播源管理（嵌入设置抽屉）：M3U 订阅的添加 / 探活 / 移除 / 导出，
@@ -76,6 +78,36 @@ export function LiveSourceManager() {
   const editingSource = editing ? store.liveSubscriptions.find((s) => s.url === editing) : undefined;
 
   const exportM3u = (url: string) => {
+    // Android 原生壳：无服务端导出接口，前端拉取播放列表生成 M3U 文本下载
+    if (IS_NATIVE_APP) {
+      void (async () => {
+        try {
+          const { playlist } = await fetchLivePlaylistRaw(url);
+          const esc = (s: string) => s.replace(/"/g, "'");
+          const lines = ['#EXTM3U'];
+          if (playlist.name) lines.push(`#PLAYLIST:${playlist.name}`);
+          for (const c of playlist.channels) {
+            const attrs = [
+              `tvg-id="${esc(c.tvgId || c.id)}"`,
+              c.rawName ? `tvg-name="${esc(c.rawName)}"` : '',
+              c.logo ? `tvg-logo="${esc(c.logo)}"` : '',
+              `group-title="${esc(c.group || '')}"`,
+            ].filter(Boolean).join(' ');
+            lines.push(`#EXTINF:-1 ${attrs},${c.name}`);
+            lines.push(c.url);
+          }
+          const blob = new Blob([lines.join('\n')], { type: 'audio/x-mpegurl;charset=utf-8' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `${playlist.name || 'libretv-live'}.m3u`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        } catch (err) {
+          toast(err instanceof Error ? err.message : '导出失败', 'error');
+        }
+      })();
+      return;
+    }
     window.open(api.liveExportUrl(url), '_blank', 'noopener');
   };
 

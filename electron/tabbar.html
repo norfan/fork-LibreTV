@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LibreTV 标签栏</title>
+<style>
+  :root { --bg: #0b101a; --chip: #161c28; --chip-active: #2563eb; --text: #e5e7eb; --muted: #94a3b8; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg); color: var(--text); font: 13px/1.2 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    -webkit-app-region: drag; user-select: none; overflow: hidden;
+  }
+  #bar { display: flex; align-items: stretch; height: 40px; padding: 0 6px; gap: 4px; }
+  #tabs { display: flex; align-items: center; gap: 4px; flex: 1; overflow-x: auto; scrollbar-width: none; }
+  #tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    -webkit-app-region: no-drag; display: flex; align-items: center; gap: 6px; max-width: 200px; height: 28px;
+    padding: 0 8px; background: var(--chip); border-radius: 6px; cursor: pointer; white-space: nowrap; flex: 0 0 auto;
+  }
+  .tab.active { background: var(--chip-active); }
+  .tab .t { overflow: hidden; text-overflow: ellipsis; }
+  .tab .x { color: var(--muted); font-size: 12px; padding: 0 2px; border-radius: 4px; }
+  .tab .x:hover { color: #fff; background: rgba(255,255,255,.18); }
+  #new {
+    -webkit-app-region: no-drag; flex: 0 0 auto; width: 28px; height: 28px; margin: auto 0; border: none;
+    background: var(--chip); color: var(--text); border-radius: 6px; cursor: pointer; font-size: 16px; line-height: 1;
+  }
+  #new:hover { background: #1f2937; }
+  #nav { -webkit-app-region: no-drag; flex: 0 0 260px; height: 28px; margin: auto 0; padding: 0 10px; border: none;
+    border-radius: 6px; background: var(--chip); color: var(--text); outline: none; }
+  #nav::placeholder { color: var(--muted); }
+  #ctrls { -webkit-app-region: no-drag; display: flex; align-items: center; gap: 2px; margin: auto 0; }
+  .ctl { width: 34px; height: 28px; border: none; background: transparent; color: var(--text); cursor: pointer; font-size: 13px; border-radius: 6px; }
+  .ctl:hover { background: rgba(255,255,255,.12); }
+  #close:hover { background: #ef4444; }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <div id="tabs"></div>
+    <button id="new" title="新建标签页">+</button>
+    <input id="nav" type="text" placeholder="输入网址或站内路径后回车导航…" spellcheck="false" />
+    <div id="ctrls">
+      <button class="ctl" id="reload" title="刷新当前页">⟳</button>
+      <button class="ctl" id="min" title="最小化">—</button>
+      <button class="ctl" id="max" title="最大化/还原">▢</button>
+      <button class="ctl" id="fs" title="全屏">⛶</button>
+      <button class="ctl" id="close" title="关闭">✕</button>
+    </div>
+  </div>
+<script>
+  (function () {
+    var libretv = window.libretv;
+    var tabsEl = document.getElementById('tabs');
+    var navEl = document.getElementById('nav');
+    var state = { activeId: null, tabs: [] };
+
+    function render() {
+      tabsEl.innerHTML = '';
+      if (!state.tabs || state.tabs.length === 0) {
+        var ph = document.createElement('div');
+        ph.className = 'tab';
+        ph.textContent = 'LibreTV 启动中…';
+        tabsEl.appendChild(ph);
+        return;
+      }
+      state.tabs.forEach(function (t) {
+        var el = document.createElement('div');
+        el.className = 'tab' + (t.id === state.activeId ? ' active' : '');
+        var title = document.createElement('span');
+        title.className = 't';
+        title.textContent = t.title || t.url || '新标签页';
+        title.title = t.title || t.url || '新标签页';
+        var x = document.createElement('span');
+        x.className = 'x';
+        x.textContent = '×';
+        x.addEventListener('click', function (e) {
+          e.stopPropagation();
+          libretv.ipcSend('libretv:tabs:close', t.id);
+        });
+        el.appendChild(title);
+        el.appendChild(x);
+        el.addEventListener('click', function () { libretv.ipcSend('libretv:tabs:switch', t.id); });
+        tabsEl.appendChild(el);
+      });
+      // 同步导航框显示当前活动标签地址（用户未聚焦时）
+      if (document.activeElement !== navEl && state.activeId) {
+        var act = state.tabs.find(function (t) { return t.id === state.activeId; });
+        navEl.value = act ? (act.url || '') : '';
+      }
+    }
+
+    libretv.ipcOn('libretv:tabs:state', function (s) { state = s; render(); });
+    libretv.ipcSend('libretv:tabs:request-state');
+
+    document.getElementById('new').addEventListener('click', function () { libretv.ipcSend('libretv:tabs:new'); });
+    document.getElementById('reload').addEventListener('click', function () { libretv.ipcSend('libretv:tabs:reload'); });
+    navEl.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        libretv.ipcSend('libretv:tabs:navigate', state.activeId, navEl.value);
+      }
+    });
+    document.getElementById('min').addEventListener('click', function () { libretv.ipcSend('libretv:window:min'); });
+    document.getElementById('max').addEventListener('click', function () { libretv.ipcSend('libretv:window:max'); });
+    document.getElementById('fs').addEventListener('click', function () { libretv.ipcSend('libretv:window:toggle-fullscreen'); });
+    document.getElementById('close').addEventListener('click', function () { libretv.ipcSend('libretv:window:close'); });
+  })();
+</script>
+</body>
+</html>

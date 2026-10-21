@@ -112,3 +112,22 @@ export function buildWatchUrl(params: {
   if (params.detail) sp.set('detail', params.detail);
   return `/watch?${sp.toString()}`;
 }
+
+/**
+ * 清洗搜索关键词：移动端（尤其 Android WebView + 中文输入法）下，
+ * 复制粘贴常带入零宽空格、BOM、软连字符、全角空格、换行等不可见字符，
+ * 导致上游 wd= 带垃圾字符、结果与关键词不匹配。这里统一清理掉。
+ * 保留正常汉字/字母/数字/标点，仅折叠可见空白。
+ */
+export function sanitizeSearchQuery(raw: string): string {
+  if (!raw) return '';
+  return raw
+    // 控制字符（含 \t \n \r）、C1 区、零宽/格式字符、BOM、软连字符、行/段分隔符
+    .replace(/[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200D\u2060\uFEFF\u2028\u2029]/g, '')
+    // 全角空格 → 半角
+    .replace(/　/g, ' ')
+    // 折叠所有空白为单空格（半角/全角已归一）
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+}

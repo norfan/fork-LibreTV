@@ -12,6 +12,37 @@ import {
 } from '@/lib/video-prefetcher';
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
+import { IS_NATIVE_APP, streamProxyUrl, proxyUrl } from '@/lib/native-env';
+
+
+/** 是否已是代理地址（同源 /api/proxy、同源 /api/live/stream 或本地代理） */
+function isProxiedMediaUrl(url: string): boolean {
+  return (
+    url.startsWith('/api/proxy') ||
+    url.startsWith('/api/live/stream') ||
+    url.includes('127.0.0.1:8964')
+  );
+}
+
+/** 剥掉代理前缀取原始地址（本地流代理 → 原始 m3u8；透传代理参数 → 目标 URL） */
+function stripProxyPrefix(url: string): string {
+  if (url.startsWith('/api/proxy?url=')) {
+    try {
+      return decodeURIComponent(url.slice('/api/proxy?url='.length));
+    } catch {
+      return url;
+    }
+  }
+  const m = url.match(/[?&]url=([^&]+)/);
+  if (m && url.includes('127.0.0.1:8964')) {
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return url;
+    }
+  }
+  return url;
+}
 
 /**
  * 播放器外壳：ArtPlayer + hls.js（旧版 player.js 的 React 化）。
@@ -205,11 +236,14 @@ export function PlayerShell({
           // （同源 cookie 鉴权，规避 CORS/防盗链/分片被拒）
           if (
             allowProxyFallback &&
-            !mediaUrl.startsWith('/api/proxy') &&
+            !isProxiedMediaUrl(mediaUrl) &&
             (decision.attempt >= 2 || data.details === 'manifestLoadError')
           ) {
             showHint('直连失败，改用代理重试...');
-            setupHls(video, `/api/proxy?url=${encodeURIComponent(mediaUrl)}`, false);
+            const fallback = IS_NATIVE_APP
+              ? proxyUrl(stripProxyPrefix(mediaUrl))
+              : `/api/proxy?url=${encodeURIComponent(mediaUrl)}`;
+            setupHls(video, fallback, false);
             return;
           }
           showHint(`${decision.reason}（第 ${decision.attempt} 次）...`);
@@ -253,13 +287,17 @@ export function PlayerShell({
     setShowPoster(true);
     const art = artRef.current;
     if (!art) return;
-    setupHls(art.video, targetUrl, true);
+    const mediaUrl = IS_NATIVE_APP && !targetUrl.includes('/live/stream') && !targetUrl.startsWith('/api/proxy')
+      ? streamProxyUrl(targetUrl)
+      : targetUrl;
+    setupHls(art.video, mediaUrl, true);
   };
 
   // —— 创建播放器（仅一次，挂载即创建） ——
   useEffect(() => {
     if (!containerRef.current || !propsRef.current.url) return;
-    const initialUrl = propsRef.current.url;
+    // 原生壳：m3u8 走本地代理（重写内部 URL，分片/密钥均经代理，规避 WebView CORS 与防盗链）
+    const initialUrl = IS_NATIVE_APP ? streamProxyUrl(propsRef.current.url) : propsRef.current.url;
 
     // 初始化每集状态
     mediaHealthyRef.current = true;
@@ -296,7 +334,11 @@ export function PlayerShell({
       moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
       customType: {
         m3u8: (video: HTMLVideoElement, mediaUrl: string) => {
-          setupHls(video, mediaUrl, true);
+          // 已是代理地址（同源 /api/live/stream 或本地）不重复包装
+          const wrapped = IS_NATIVE_APP && !mediaUrl.includes('/live/stream') && !mediaUrl.startsWith('/api/proxy')
+            ? streamProxyUrl(mediaUrl)
+            : mediaUrl;
+          setupHls(video, wrapped, true);
         },
       },
     });

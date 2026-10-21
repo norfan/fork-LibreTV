@@ -16,8 +16,18 @@ export function getPassword(): string {
   return process.env.PASSWORD || '';
 }
 
+/**
+ * 桌面端模式：由 Electron 主进程以 DESKTOP=1 启动内置服务时置位。
+ * 该模式下跳过密码校验（视为已登录），用于本地单人、双击即用的桌面发行版，
+ * 不影响常规 Web 部署（未设置该变量时行为与原来完全一致）。
+ */
+export function isDesktopMode(): boolean {
+  return process.env.DESKTOP === '1';
+}
+
 export function isPasswordConfigured(): boolean {
-  return getPassword().length > 0;
+  // 桌面模式视为已配置密码，避免 API 守卫返回 503
+  return getPassword().length > 0 || isDesktopMode();
 }
 
 function getSecret(): string {
@@ -63,6 +73,8 @@ export function checkPassword(input: string): boolean {
 
 /** 从请求 Cookie 中解析会话 */
 export function sessionFromCookieHeader(cookieHeader: string | null): boolean {
+  // 桌面模式：恒为已登录，跳过鉴权
+  if (isDesktopMode()) return true;
   if (!cookieHeader) return false;
   const cookies = cookieHeader.split(';');
   for (const c of cookies) {

@@ -227,7 +227,17 @@ describe('POST /api/live/probe', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        const headers = (init?.headers ?? {}) as Record<string, string>;
+        // fetch-utils 会统一把 headers 规范化为 Headers 实例（注入默认 UA），
+        // 此处两种形态都要能读到；Headers 的键为小写，转回首字母大写以匹配 Range 读取
+        const headers: Record<string, string> = {};
+        const rawHeaders = init?.headers;
+        if (rawHeaders instanceof Headers) {
+          rawHeaders.forEach((value, key) => {
+            headers[key.charAt(0).toUpperCase() + key.slice(1)] = value;
+          });
+        } else if (rawHeaders) {
+          Object.assign(headers, rawHeaders as Record<string, string>);
+        }
         seen.push({ url, range: headers.Range });
         if (url.includes('/live/master.m3u8') || url.includes('/live/media.m3u8')) {
           // 模拟严格按 Range 截断的源：一旦带 Range 就只回 2 字节

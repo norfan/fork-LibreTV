@@ -1,10 +1,27 @@
 'use client';
 
 import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload } from './types';
+import { IS_NATIVE_APP } from './native-env';
+import { searchSource, aggregateOutcomes } from './services/search-service';
+import { fetchVideoDetail } from './services/detail-service';
+import { fetchLivePlaylistRaw } from './services/live-playlist-service';
+import { fetchEpgPrograms, currentAndNext } from './services/live-epg-service';
+import { fetchSourceList } from './services/source-list-service';
+import { testSource } from './services/source-test-service';
+import { fetchDoubanRecommend } from './douban';
+import { fetchBangumiCalendar } from './bangumi';
+import { fetchHotList, isHotListId } from './douban-weekly';
+import { probeOne } from '@/lib/probe-core';
 
 /**
  * 客户端 API 封装。401 时触发全局事件打开登录框，
  * 替代旧版在每个函数里手工检查 isPasswordVerified 的散弹式写法。
+ *
+ * 双轨：
+ * - 桌面/Web：请求同源 /api/*（Next.js 服务端路由代理上游）；
+ * - Android 原生壳：无 Node 服务端，直接在前端执行同构 service 逻辑
+ *   （fetchUpstream 已按 native-env 改写为本地代理出口，免 CORS），
+ *   流式协议（NDJSON）退化为完成回调。
  */
 
 export class ApiError extends Error {
@@ -86,6 +103,9 @@ async function consumeNdjson<T>(res: Response, onEvent: (event: T) => void): Pro
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  // Android 原生壳：前端直连执行（无 /api 服务端）
+  if (IS_NATIVE_APP) return nativeRequest<T>(url, init);
+
   let res: Response;
   try {
     res = await fetch(url, init);
@@ -105,6 +125,191 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+// —— Android 原生壳直连实现 ——
+
+/** 打包内置环境（与 Electron 桌面端 desktop-env.json 同源，构建时写入 out/desktop-env.json） */
+async function loadBundledEnv(): Promise<{
+  defaultSources: SourceConfig[];
+  defaultLiveSources: LivePlaylistResponse['channels'] extends never ? never : { name: string; url: string; epg?: string }[];
+  defaultSubscriptions: { name: string; url: string }[];
+}> {
+  try {
+    const res = await fetch('/desktop-env.json', { cache: 'no-cache' });
+    if (!res.ok) return { defaultSources: [], defaultLiveSources: [], defaultSubscriptions: [] };
+    const env = (await res.json()) as Record<string, string | undefined>;
+    const parse = <V,>(raw: string | undefined): V[] => {
+      if (!raw) return [];
+      try {
+        const v = JSON.parse(raw);
+        return Array.isArray(v) ? (v as V[]) : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      defaultSources: parse<SourceConfig>(env.DEFAULT_SOURCES),
+      defaultLiveSources: parse<{ name: string; url: string; epg?: string }>(env.DEFAULT_LIVE_SOURCES),
+      defaultSubscriptions: parse<{ name: string; url: string }>(env.DEFAULT_SUBSCRIPTIONS),
+    };
+  } catch {
+    return { defaultSources: [], defaultLiveSources: [], defaultSubscriptions: [] };
+  }
+}
+
+function nativeStatus(): AuthStatusResponse {
+  return {
+    passwordRequired: false,
+    verified: true,
+    version: 'android',
+    desktop: false,
+    defaultSources: [],
+    defaultLiveSources: [],
+    defaultSubscriptions: [],
+    defaultRecommendSource: null,
+    defaultImageMode: null,
+  };
+}
+
+/** 原生壳请求分发：按 URL 前缀路由到同构 service（与 /api 路由同一逻辑） */
+async function nativeRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const path = url.split('?')[0];
+  const sp = new URLSearchParams(url.split('?')[1] || '');
+
+  if (path === '/api/status') {
+    // 内置源异步加载：合并进 status（React Query 会缓存，一次请求）
+    const env = await loadBundledEnv();
+    return { ...nativeStatus(), ...env } as T;
+  }
+  if (path === '/api/auth') {
+    // 原生壳无密码体系：登录态恒真
+    return { success: true } as T;
+  }
+  if (path === '/api/search') {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { wd: string; sources: SourceConfig[]; filterAdult?: boolean };
+    const wd = (body.wd || '').trim();
+    if (!wd) throw new ApiError('搜索关键词无效', 400);
+    if (!Array.isArray(body.sources) || body.sources.length === 0) {
+      throw new ApiError('请至少选择一个点播源', 400);
+    }
+    const filterAdult = body.filterAdult !== false;
+    const outcomes = await Promise.all(body.sources.map((s) => searchSource(s, wd)));
+    return aggregateOutcomes(outcomes, wd, filterAdult) as T;
+  }
+  if (path === '/api/detail') {
+    const id = (sp.get('id') || '').trim();
+    const source = sp.get('source') ? (JSON.parse(sp.get('source') as string) as SourceConfig) : null;
+    if (!id) throw new ApiError('无效的视频ID', 400);
+    if (!source) throw new ApiError('无效的点播源配置', 400);
+    const baseUrl = sp.get('baseUrl') || undefined;
+    try {
+      return (await fetchVideoDetail(id, source, baseUrl)) as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '获取详情失败', err instanceof Error && err.message === '未找到播放资源' ? 404 : 502);
+    }
+  }
+  if (path === '/api/douban') {
+    const type = sp.get('type') === 'tv' ? 'tv' : 'movie';
+    const tag = (sp.get('tag') || '热门').slice(0, 20);
+    const pageStart = Math.max(0, parseInt(sp.get('pageStart') || '0', 10) || 0);
+    const pageSize = Math.min(50, Math.max(1, parseInt(sp.get('pageSize') || '25', 10) || 25));
+    try {
+      const items = await fetchDoubanRecommend(type, tag, pageStart, pageSize);
+      return { items } as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '豆瓣推荐获取失败', 502);
+    }
+  }
+  if (path === '/api/hot-list') {
+    const id = sp.get('id') || '';
+    if (!isHotListId(id)) throw new ApiError(`未知榜单: ${id.slice(0, 30)}`, 400);
+    try {
+      const items = await fetchHotList(id);
+      return { items } as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '榜单获取失败', 502);
+    }
+  }
+  if (path === '/api/bangumi/calendar') {
+    try {
+      const items = await fetchBangumiCalendar();
+      return { items } as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '番组日历获取失败', 502);
+    }
+  }
+  if (path === '/api/live/playlist') {
+    const url = (sp.get('url') || '').trim();
+    if (!url) throw new ApiError('缺少 url 参数', 400);
+    try {
+      const { playlist } = await fetchLivePlaylistRaw(url);
+      return playlist as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '订阅拉取失败', 502);
+    }
+  }
+  if (path === '/api/live/epg') {
+    const epgUrl = (sp.get('url') || '').trim();
+    const channel = (sp.get('channel') || '').trim();
+    if (!epgUrl || !channel) throw new ApiError('缺少 url 或 channel 参数', 400);
+    try {
+      const programMap = await fetchEpgPrograms(epgUrl);
+      const programs = programMap.get(channel) ?? [];
+      const { current, next } = currentAndNext(programs);
+      return { channelId: channel, current, next, programs } as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '节目单获取失败', 502);
+    }
+  }
+  if (path === '/api/live/probe') {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { urls: string[] };
+    const urls = Array.isArray(body.urls) ? body.urls.slice(0, 50) : [];
+    const signal = init?.signal ?? undefined;
+    // 原生壳：前端并发探测（经本地代理，无 CORS；并发 4 避免打爆弱源）
+    const results: LiveProbeResult[] = [];
+    const queue = [...urls];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      for (;;) {
+        const u = queue.shift();
+        if (!u) return;
+        if (signal?.aborted) return;
+        try {
+          const o = await probeOne(u);
+          results.push({
+            url: o.url,
+            ok: o.ok,
+            status: o.status,
+            ms: o.ms,
+            level: o.level,
+            error: o.error,
+            codec: o.codec,
+            timedOut: o.timedOut,
+            kbps: o.kbps,
+          });
+        } catch {
+          results.push({ url: u, ok: false, error: '探测失败' });
+        }
+      }
+    });
+    await Promise.all(workers);
+    return { results } as T;
+  }
+  if (path === '/api/source/test') {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { url?: string };
+    if (!body.url) throw new ApiError('请求格式错误', 400);
+    return (await testSource(body.url)) as T;
+  }
+  if (path === '/api/source-list') {
+    const url = (sp.get('url') || '').trim();
+    if (!/^https?:\/\//.test(url)) throw new ApiError('无效的订阅地址', 400);
+    try {
+      return (await fetchSourceList(url)) as T;
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '订阅拉取失败', 502);
+    }
+  }
+  throw new ApiError(`原生壳暂不支持该接口: ${path}`, 501);
+}
+
 export const api = {
   status: () => request<AuthStatusResponse>('/api/status'),
 
@@ -121,6 +326,7 @@ export const api = {
    * 聚合搜索。传入 onSource 时走 /api/search?stream=1 的 NDJSON 流：
    * 每个源结算立即回调（健康源结果不再等坏源超时），最终以聚合结果 resolve。
    * 未传 onSource 或流不可用时回退为一次性 JSON 请求。
+   * Android 原生壳：无服务端流，退化为「并行执行 + 逐源回调」。
    */
   search: async (
     wd: string,
@@ -137,6 +343,17 @@ export const api = {
         body: JSON.stringify({ wd, sources, filterAdult }),
         signal,
       });
+    }
+    if (IS_NATIVE_APP) {
+      // 原生壳：并行跑各源，边完成边回调（顺序不保证，最终结果仍聚合排序）
+      const outcomes = await Promise.all(
+        sources.map(async (s) => {
+          const outcome = await searchSource(s, wd);
+          onSource(outcome);
+          return outcome;
+        })
+      );
+      return aggregateOutcomes(outcomes, wd, filterAdult);
     }
     return searchStream(wd, sources, filterAdult, onSource, signal);
   },
@@ -245,12 +462,18 @@ export const api = {
   /**
    * 流式测活：服务端以 NDJSON 逐条推送（命中缓存的立即返回），
    * 结果边测边回调，列表状态点可以边测边亮。
+   * Android 原生壳：退化为批量探测，逐条回调。
    */
   liveProbeStream: async (
     urls: string[],
     onResult: (result: LiveProbeResult) => void,
     signal?: AbortSignal
   ): Promise<void> => {
+    if (IS_NATIVE_APP) {
+      const { results } = await api.liveProbe(urls, signal);
+      for (const r of results) onResult(r);
+      return;
+    }
     const res = await fetch('/api/live/probe?stream=1', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

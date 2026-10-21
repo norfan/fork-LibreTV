@@ -8,6 +8,9 @@ import { LIVE_PROBE_TTL_MS, useAppStore, type LiveProbeEntry } from '@/lib/store
  * 直播频道批量测活 hook：
  * - 结果持久化到 store（liveProbeResults），6 小时内直接复用（LIVE_PROBE_TTL_MS）；
  * - 触发探测时只补测缺失或已过期的频道，全部仍有效则提示跳过；
+ * - **频道级探测**：主线路 + 前 MIRROR_PROBE_COUNT 条备用线路一起测——
+ *   只测主线路会让「主 URL 失效但备用线路可播」的频道误标红（实测央视分组
+ *   8/58 个频道如此），而频道级绿点语义（主 ok 或任一 mirror ok）需要这些结果；
  * - 服务端以 NDJSON 流式逐条返回，结果边测边写入列表（节流合并，避免高频 re-render）；
  * - 每批 CHUNK_SIZE 条并行 CHUNK_CONCURRENCY 批，服务端批内并发 16、单 host 在途 ≤3（按源排队，不冲垮弱源）；
  * - 目标数无上限（仅 MAX_TARGETS 保险阀防病态列表）：几千频道自动分批排队跑完，
@@ -25,18 +28,45 @@ export interface ProbeResult {
   timedOut?: boolean;
   /** 分片吞吐估算（kbps），低于阈值为「源限速」 */
   kbps?: number;
+  /** 展示层标记：该结果来自备用线路（主线路不可播、备用线路可播时透出） */
+  viaMirror?: boolean;
+}
+
+/** 测活目标：频道主线路 URL + 去重时保留的备用线路 */
+export interface ProbeTarget {
+  url: string;
+  mirrors?: string[];
 }
 
 const CHUNK_SIZE = 50;
 /** 同时在途的批次数：与 CHUNK_SIZE 相乘即最大并发探测规模 */
 const CHUNK_CONCURRENCY = 2;
+/** 每个频道最多探测的备用线路数：主线路 + 此前 N 条（跨源去重按出现顺序保留） */
+export const MIRROR_PROBE_COUNT = 3;
 /**
- * 单轮测活目标数上限（保险阀）：正常几千个频道分批排队都能跑完，不设人为瓶颈；
+ * 单轮测活目标频道数上限（保险阀）：正常几千个频道分批排队都能跑完，不设人为瓶颈；
  * 只防病态超大列表（如数十万行的脏 M3U）拖死浏览器与服务端，超出部分提示后丢弃。
  */
 const MAX_TARGETS = 20_000;
+/** 单轮探测的 URL 总数上限：频道数 × (1+MIRROR_PROBE_COUNT) 的病态放大兜底 */
+const MAX_URLS = 60_000;
 /** 流式结果的写回节流间隔：把高频到达的结果合并成一次 store 更新 */
 const FLUSH_INTERVAL_MS = 200;
+
+/** 展开探测目标：主线路 + 前 MIRROR_PROBE_COUNT 条备用线路，去重保序 */
+function expandTargets(targets: ProbeTarget[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of targets) {
+    const urls = [t.url, ...(t.mirrors ?? []).slice(0, MIRROR_PROBE_COUNT)];
+    for (const u of urls) {
+      if (!u || seen.has(u)) continue;
+      seen.add(u);
+      out.push(u);
+    }
+  }
+  return out;
+}
 
 export function useLiveProbe() {
   const cache = useAppStore((s) => s.liveProbeResults);
@@ -112,13 +142,17 @@ export function useLiveProbe() {
   }, []);
 
   const probe = useCallback(
-    async (targets: { url: string }[]) => {
-      const allUrls = [...new Set(targets.map((t) => t.url))];
-      if (allUrls.length === 0) return;
-      if (allUrls.length > MAX_TARGETS) {
+    async (targets: ProbeTarget[]) => {
+      if (targets.length === 0) return;
+      if (targets.length > MAX_TARGETS) {
         showHint(`频道数超过 ${MAX_TARGETS}，仅测前 ${MAX_TARGETS} 个，请精简订阅源`);
       }
-      const urls = allUrls.slice(0, MAX_TARGETS);
+      // 频道级展开：主线路 + 前 MIRROR_PROBE_COUNT 条备用线路（去重保序）
+      let urls = expandTargets(targets.slice(0, MAX_TARGETS));
+      if (urls.length > MAX_URLS) {
+        showHint(`探测目标过多（${urls.length} 条线路），仅测前 ${MAX_URLS} 条`);
+        urls = urls.slice(0, MAX_URLS);
+      }
 
       // 6 小时内已测过的直接复用，仅补测缺失或过期的频道
       const now = Date.now();

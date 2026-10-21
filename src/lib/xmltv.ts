@@ -1,4 +1,3 @@
-import { gunzipSync } from 'node:zlib';
 import type { EpgProgram } from './types';
 
 /**
@@ -17,6 +16,18 @@ const TITLE_RE = /<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/i;
 const DESC_RE = /<desc(?:\s[^>]*)?>([\s\S]*?)<\/desc>/i;
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+let zlibModule: typeof import('node:zlib') | null = null;
+
+/** 仅在服务端懒加载 node:zlib；客户端不会静态打包该内置模块 */
+async function ensureZlib(): Promise<typeof import('node:zlib') | null> {
+  if (zlibModule) return zlibModule;
+  if (typeof window !== 'undefined') return null;
+  // webpackIgnore 确保客户端构建忽略这条 import；XMLTV gzip 只在服务端处理
+  //（Android 端本地代理会返回已解压内容，浏览器端 fetch 也拿到明文）。
+  zlibModule = await import(/* webpackIgnore: true */ 'node:zlib');
+  return zlibModule;
+}
 
 /** 安全解码码点：畸形实体（越界/NaN）返回空串而非抛 RangeError，避免单条脏数据毁掉整份 EPG */
 function safeCodePoint(n: number): string {
@@ -69,20 +80,30 @@ function extractAttrs(attrText: string): Record<string, string> {
 }
 
 /**
- * 解析 XMLTV 内容。string 直接入扫描；Buffer 自动识别 gzip（1f 8b 魔数）解压。
+ * 解析 XMLTV 内容。string 直接入扫描；Uint8Array/Buffer 自动识别 gzip（1f 8b 魔数）解压。
  * 只保留 `[now, now + windowMs]` 窗口内的节目，按频道分组并按开播时间排序。
+ *
+ * 浏览器/WebView 兼容：入参统一按 Uint8Array 处理（Buffer 是其子类）；
+ * gzip 解压依赖 node:zlib（仅服务端路径需要——Android 代理层请求上游时
+ * 带 Accept-Encoding: identity，拿到的已是明文，不会进入 gzip 分支）。
  */
-export function parseXmltv(
-  content: string | Buffer,
+export async function parseXmltv(
+  content: string | Uint8Array,
   windowMs: number = DEFAULT_WINDOW_MS,
   now: number = Date.now()
-): Map<string, EpgProgram[]> {
+): Promise<Map<string, EpgProgram[]>> {
   let text: string;
-  if (Buffer.isBuffer(content)) {
-    text =
-      content.length >= 2 && content[0] === 0x1f && content[1] === 0x8b
-        ? gunzipSync(content).toString('utf8')
-        : content.toString('utf8');
+  if (typeof content !== 'string') {
+    const isGzip = content.length >= 2 && content[0] === 0x1f && content[1] === 0x8b;
+    if (isGzip) {
+      const zlib = await ensureZlib();
+      if (!zlib || typeof zlib.gunzipSync !== 'function') {
+        throw new Error('当前环境不支持 gzip 节目单（服务端应已解压）');
+      }
+      text = zlib.gunzipSync(content).toString('utf8');
+    } else {
+      text = new TextDecoder().decode(content);
+    }
   } else {
     text = content;
   }

@@ -5,7 +5,8 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { cn } from '@/lib/utils';
 import { SmartImage } from './smart-image';
 import { Dropdown } from './dropdown';
-import { useAppStore } from '@/lib/store';
+import { LIVE_PROBE_TTL_MS, useAppStore, type LiveProbeEntry } from '@/lib/store';
+import { api } from '@/lib/client-api';
 import {
   isSlowSource,
   matchesAlive,
@@ -15,7 +16,7 @@ import {
   type AliveFilter,
   type LiveSortMode,
 } from '@/lib/live-channel-filter';
-import { useLiveProbe, type ProbeResult } from './use-live-probe';
+import { useLiveProbe, type ProbeResult, MIRROR_PROBE_COUNT } from './use-live-probe';
 import type { LiveChannel } from '@/lib/types';
 import { EmptyState } from './states';
 
@@ -47,6 +48,8 @@ export interface LiveChannelItem extends LiveChannel {
   epg?: string;
   /** 所属直播源地址（M3U 订阅 URL），写入最近观看以便订阅删除时清理 */
   sourceUrl?: string;
+  /** 备用线路：跨源去重时被合并的同键 URL（按出现顺序）；主线路失效时播放器自动切换 */
+  mirrors?: string[];
 }
 
 interface ChannelListProps {
@@ -103,9 +106,121 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
     return () => clearInterval(timer);
   }, [isProbing]);
 
+  // —— 可见频道自动测活 ——
+  // 手动「测活」需要点击、结果 6 小时过期；直播间打开后状态点应自行亮起。
+  // 仅探测虚拟列表可见行（主线路 + 主线路不可播时的少量备用线路）：防抖 600ms、
+  // 队列单驱、失败不重试（store 6h TTL 天然去重），与手动测活互不打断。
+  const autoBusyRef = useRef(false);
+  const autoPendingRef = useRef<LiveChannelItem[] | null>(null);
+  const autoSigRef = useRef('');
+  const autoAbortRef = useRef<AbortController | null>(null);
+
+  const runAutoBatch = useCallback(async (urls: string[], signal: AbortSignal) => {
+    const uniq = [...new Set(urls)];
+    for (let i = 0; i < uniq.length; i += 40) {
+      const batch = uniq.slice(i, i + 40);
+      const entries: Record<string, LiveProbeEntry> = {};
+      try {
+        await api.liveProbeStream(
+          batch,
+          (r) => {
+            entries[r.url] = {
+              ok: r.ok,
+              ms: r.ms,
+              level: r.level,
+              error: r.error,
+              codec: r.codec,
+              timedOut: r.timedOut,
+              kbps: r.kbps,
+              timestamp: Date.now(),
+            };
+          },
+          signal
+        );
+      } catch {
+        // 批次失败/被中止：不写缓存，保持待测状态，下次可见性变化再补
+      }
+      if (Object.keys(entries).length > 0) {
+        useAppStore.getState().setLiveProbeResults(entries);
+      }
+    }
+  }, []);
+
+  const autoProbeRows = useCallback(
+    async (rows: LiveChannelItem[]) => {
+      autoPendingRef.current = rows;
+      if (autoBusyRef.current) return;
+      autoBusyRef.current = true;
+      autoAbortRef.current?.abort();
+      const controller = new AbortController();
+      autoAbortRef.current = controller;
+      try {
+        while (autoPendingRef.current) {
+          const batch = autoPendingRef.current;
+          autoPendingRef.current = null;
+          if (batch.length === 0) continue;
+          const now = Date.now();
+          const store = useAppStore.getState().liveProbeResults;
+          const fresh = (u: string) => {
+            const e = store[u];
+            return Boolean(e && now - e.timestamp < LIVE_PROBE_TTL_MS);
+          };
+          // 阶段 1：可见行主线路（未测/已过期的）
+          const primaries = batch.map((r) => r.url).filter((u) => !fresh(u));
+          if (primaries.length > 0) await runAutoBatch(primaries, controller.signal);
+          // 阶段 2：主线路不可播（含仍未决）的行，补测前 MIRROR_PROBE_COUNT 条备用线路，
+          // 让「经备用线路可播」的频道也亮绿点（播放器此时确实能播）；
+          // 与手动测活同口径（实测只测 2 条时，央视分组 8 个频道第 3 条起才有可播线路）
+          const store2 = useAppStore.getState().liveProbeResults;
+          const mirrorTargets: string[] = [];
+          for (const r of batch) {
+            const e = store2[r.url];
+            const primaryOk = Boolean(e && now - e.timestamp < LIVE_PROBE_TTL_MS && e.ok);
+            if (primaryOk) continue;
+            for (const m of (r.mirrors ?? []).slice(0, MIRROR_PROBE_COUNT)) {
+              const me = store2[m];
+              if (!me || now - me.timestamp >= LIVE_PROBE_TTL_MS) mirrorTargets.push(m);
+            }
+          }
+          if (mirrorTargets.length > 0) await runAutoBatch(mirrorTargets, controller.signal);
+        }
+      } finally {
+        autoBusyRef.current = false;
+      }
+    },
+    [runAutoBatch]
+  );
+
+  // 卸载时中止在途自动测活
+  useEffect(() => () => { autoAbortRef.current?.abort(); }, []);
+
   const favSet = useMemo(() => new Set(liveFavorites), [liveFavorites]);
   const recentOrder = useMemo(() => new Map(liveRecent.map((r, i) => [r.url, i] as const)), [liveRecent]);
   const normalizedKeyword = useMemo(() => normalizeForSearch(debouncedKeyword.trim()), [debouncedKeyword]);
+
+  // 频道级可用性（绿点语义 = 该频道能否观看）：
+  // 主线路可播 → 主线路结果；主线路不可播/未知但某条备用线路可播 → 透出该备用结果
+  // （标记 viaMirror，播放器此时确实能播）；全部未知 → 主线路结果。
+  const effectiveProbes = useMemo(() => {
+    const map = new Map<string, ProbeResult | undefined>();
+    for (const c of channels) {
+      const primary = probeResults.get(c.url);
+      if (primary?.ok) {
+        map.set(c.url, primary);
+        continue;
+      }
+      let via: ProbeResult | undefined;
+      for (const m of c.mirrors ?? []) {
+        const p = probeResults.get(m);
+        if (p?.ok) {
+          via = p;
+          break;
+        }
+      }
+      map.set(c.url, via ? { ...via, viaMirror: true } : primary);
+    }
+    return map;
+  }, [channels, probeResults]);
 
   // 先做视图/分组/搜索/排序（不含可用性筛选）：可用性计数必须基于这份列表，
   // 否则点击筛选后 filtered 收缩，两个计数会跟着变小、与实际展示对不上
@@ -127,15 +242,15 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
     if (normalizedKeyword) {
       list = list.filter((c) => matchesKeyword(c, normalizedKeyword));
     }
-    return sortChannels(list, sortMode, { recentOrder, probeOf: (url) => probeResults.get(url) });
-  }, [channels, favSet, liveRecent, view, group, normalizedKeyword, sortMode, recentOrder, probeResults]);
+    return sortChannels(list, sortMode, { recentOrder, probeOf: (url) => effectiveProbes.get(url) });
+  }, [channels, favSet, liveRecent, view, group, normalizedKeyword, sortMode, recentOrder, effectiveProbes]);
 
   const filtered = useMemo(
     () =>
       aliveFilter === 'off'
         ? matched
-        : matched.filter((c) => matchesAlive(probeResults.get(c.url), aliveFilter)),
-    [matched, aliveFilter, probeResults]
+        : matched.filter((c) => matchesAlive(effectiveProbes.get(c.url), aliveFilter)),
+    [matched, aliveFilter, effectiveProbes]
   );
 
   // 上报筛选排序结果给页面（键盘换台用）；列表存父组件 ref，不触发父组件重渲染
@@ -148,13 +263,13 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
     let ok = 0;
     let green = 0;
     for (const c of matched) {
-      const p = probeResults.get(c.url);
+      const p = effectiveProbes.get(c.url);
       if (!p?.ok) continue;
       ok++;
       if (matchesAlive(p, 'green')) green++;
     }
     return { ok, green };
-  }, [matched, probeResults]);
+  }, [matched, effectiveProbes]);
 
   // 键盘/锚定滚动需要按 URL 反查索引；filtered 随测活结果变化（排序含可用性），
   // 用 ref 读取最新值，避免测活写回触发重新锚定打断用户滚动
@@ -168,6 +283,21 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
     estimateSize: (i) => (filtered[i].group ? 51 : 47),
     overscan: 10,
     getItemKey: (i) => filtered[i].url,
+  });
+
+  // 可见行变化（滚动/筛选/排序/测活写回）→ 防抖后自动测活，让状态点无需手动点击即亮起。
+  // 每次渲染后比对可见行 URL 签名，无变化则跳过；滚动过程中只调度最后一帧。
+  useEffect(() => {
+    const rows = virtualizer
+      .getVirtualItems()
+      .map((vi) => filtered[vi.index])
+      .filter((c): c is LiveChannelItem => Boolean(c));
+    if (rows.length === 0) return;
+    const sig = rows.map((r) => r.url).join('|');
+    if (sig === autoSigRef.current) return;
+    autoSigRef.current = sig;
+    const timer = setTimeout(() => { void autoProbeRows(rows); }, 600);
+    return () => clearTimeout(timer);
   });
 
   // 切换筛选/排序/频道时：重置键盘光标，并把当前播放频道锚定到可视区（找不到则回顶部）
@@ -341,15 +471,30 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
         )}
       </div>
 
-      {/* 分组标签条（横向可滑动） */}
+      {/* 分组筛选（下拉选择：分组多时横向标签条过长、滚动条难拖动且看不全，
+          改为可滚动面板的下拉，并支持键盘导航与清除） */}
       {view === 'all' && groups.length > 0 && (
-        <div className="px-3 pb-2 shrink-0">
-          <div className="flex gap-1.5 overflow-x-auto scrollbar-thin pb-1">
-            <GroupChip active={!group} label="全部分组" onClick={() => setGroup('')} />
-            {groups.map((g) => (
-              <GroupChip key={g} active={group === g} label={g} onClick={() => setGroup(g === group ? '' : g)} />
-            ))}
-          </div>
+        <div className="px-3 pb-2 shrink-0 flex items-center gap-1.5">
+          <Dropdown
+            className="flex-1 min-w-0 [&>button]:!py-1.5 [&>button]:!px-2 [&>button]:text-xs [&>button]:w-full"
+            value={group}
+            ariaLabel="按分组筛选"
+            onChange={(v) => setGroup(v)}
+            options={[
+              { value: '', label: `全部分组（${groups.length}）` },
+              ...groups.map((g) => ({ value: g, label: g })),
+            ]}
+          />
+          {group && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm shrink-0"
+              onClick={() => setGroup('')}
+              title="清除分组筛选"
+            >
+              清除
+            </button>
+          )}
         </div>
       )}
 
@@ -399,7 +544,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
                   active={filtered[vi.index].url === currentUrl}
                   cursor={cursor === vi.index}
                   isFav={favSet.has(filtered[vi.index].url)}
-                  probe={probeResults.get(filtered[vi.index].url)}
+                  probe={effectiveProbes.get(filtered[vi.index].url)}
                   logo={filtered[vi.index].logo}
                   imageProxyMode={imageProxyMode}
                   customProxy={customImageProxy}
@@ -412,22 +557,6 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
         )}
       </div>
     </div>
-  );
-}
-
-function GroupChip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
-  return (
-    <button
-      className={cn(
-        'shrink-0 px-2.5 py-1 rounded-full text-xs whitespace-nowrap transition-colors border',
-        active
-          ? 'bg-accent text-on-accent border-accent'
-          : 'bg-chip text-muted border-line hover:text-content hover:bg-hover'
-      )}
-      onClick={onClick}
-    >
-      {label}
-    </button>
   );
 }
 
@@ -477,13 +606,14 @@ const ChannelRow = memo(function ChannelRow({
       ? ` · ≈${probe.kbps >= 1000 ? `${(probe.kbps / 1000).toFixed(1)}Mbps` : `${probe.kbps}kbps`}`
       : '';
   const probeTitle = probe
-    ? probe.ok
-      ? slow
-        ? `源限速${speedText.replace(' · ', ' ')}，缓冲跟不上，可能无法流畅播放`
-        : `${levelText}${speedText}${probe.ms != null && probe.level === 'segment' ? ` · 延迟 ${probe.ms}ms` : ''}${isHevc ? ' · H.265 编码，需 Edge/Safari' : ''}`
-      : probe.timedOut
-        ? `${probe.error || '探测超时'} · 源可能只是慢，可直接试播确认`
-        : probe.error || '不可用'
+    ? (probe.viaMirror ? '经备用线路可播（主线路失效，播放时将自动切换）\n' : '') +
+      (probe.ok
+        ? slow
+          ? `源限速${speedText.replace(' · ', ' ')}，缓冲跟不上，可能无法流畅播放`
+          : `${levelText}${speedText}${probe.ms != null && probe.level === 'segment' ? ` · 延迟 ${probe.ms}ms` : ''}${isHevc ? ' · H.265 编码，需 Edge/Safari' : ''}`
+        : probe.timedOut
+          ? `${probe.error || '探测超时'} · 源可能只是慢，可直接试播确认`
+          : probe.error || '不可用')
     : undefined;
 
   return (

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { buildImageCandidates } from '@/lib/utils';
+import { IS_NATIVE_APP, proxyUrl } from '@/lib/native-env';
 
 interface SmartImageProps {
   /** 原始图片地址（未经代理加工，降级链由本组件按加载方式生成） */
@@ -20,6 +21,7 @@ interface SmartImageProps {
  * onError 逐级回退（豆瓣图：直连 → 公共镜像 → 内置代理）；
  * 全部失败后触发 onExhausted 并停止渲染，由调用方展示占位图。
  * referrerPolicy=no-referrer：不向图床暴露来源页，规避部分站点的 Referer 校验。
+ * Android 原生壳：<img> 无法带 Referer（防盗链图床 403），全部候选经本地代理加载。
  */
 export function SmartImage({
   url,
@@ -30,7 +32,8 @@ export function SmartImage({
   loading = 'lazy',
   onExhausted,
 }: SmartImageProps) {
-  const candidates = buildImageCandidates(url, mode, customProxy);
+  const rawCandidates = buildImageCandidates(url, mode, customProxy);
+  const candidates = IS_NATIVE_APP ? rawCandidates.map((u) => proxyUrl(u)) : rawCandidates;
   const [idx, setIdx] = useState(0);
 
   // 地址或加载方式变化时重置降级进度

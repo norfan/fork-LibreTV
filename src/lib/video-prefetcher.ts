@@ -1,4 +1,5 @@
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
+import { IS_NATIVE_APP, streamProxyUrl } from './native-env';
 import {
   buildSegmentCacheKey,
   loadCacheSettings,
@@ -115,6 +116,11 @@ export class VideoPrefetcher {
 
   /** 幂等入口：窗口已覆盖请求时不重建，否则中止当前运行并重开 */
   ensure(options: PrefetchOptions): void {
+    // 原生壳：入口即包装（分片 URL 由代理重写后已是本地地址，无需逐片处理）
+    const wrapped: PrefetchOptions = IS_NATIVE_APP
+      ? { ...options, m3u8Url: streamProxyUrl(options.m3u8Url) }
+      : options;
+    options = wrapped;
     const settings = loadCacheSettings();
     if (!settings.enabled || !shouldPrefetch()) {
       this.setState({ state: 'disabled', cached: 0, total: 0, bytes: 0 });

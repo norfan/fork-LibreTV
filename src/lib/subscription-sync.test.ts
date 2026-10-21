@@ -28,6 +28,7 @@ const SUB_URL = 'https://paste.rs/JsI9D';
 const status = (over: Partial<AuthStatusResponse> = {}): AuthStatusResponse => ({
   passwordRequired: true,
   verified: false,
+  desktop: false,
   version: 'test',
   defaultSources: [],
   defaultLiveSources: [],

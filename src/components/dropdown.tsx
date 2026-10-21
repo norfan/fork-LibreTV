@@ -120,7 +120,9 @@ export function Dropdown({
           role="listbox"
           aria-label={ariaLabel}
           className={cn(
-            'absolute right-0 top-full z-50 mt-1.5 min-w-full w-max max-h-60 overflow-y-auto py-1',
+            // 面板宽度锁定为触发按钮宽度（w-full），避免 w-max 在长选项下向右对齐（right-0）
+            // 向左溢出、被父容器 overflow-hidden 裁切导致「左侧看不全」；选项文字用 truncate 收尾。
+            'absolute right-0 top-full z-50 mt-1.5 w-full max-h-60 overflow-y-auto py-1',
             'rounded-xl border border-line bg-surface-raised shadow-xl animate-fade-in'
           )}
         >
@@ -142,14 +144,14 @@ export function Dropdown({
                   <span className="min-w-0">
                     <span
                       className={cn(
-                        'block whitespace-nowrap text-xs',
+                        'block truncate text-xs',
                         isSelected ? 'text-accent font-medium' : 'text-content'
                       )}
                     >
                       {o.label}
                     </span>
                     {o.hint && (
-                      <span className="block whitespace-nowrap text-[11px] text-faint">{o.hint}</span>
+                      <span className="block truncate text-[11px] text-faint">{o.hint}</span>
                     )}
                   </span>
                   {isSelected && <Icon name="check" className="ml-auto w-3.5 h-3.5 shrink-0 text-accent" />}
