@@ -26,6 +26,17 @@ function writeU32(buf: Uint8Array, off: number, value: number): void {
   buf[off + 3] = value & 0xff;
 }
 
+/** 写 64 位无符号（version 1 头的 8 字节 duration） */
+function writeU64(buf: Uint8Array, off: number, value: number): void {
+  writeU32(buf, off, Math.floor(value / 0x1_0000_0000));
+  writeU32(buf, off + 4, value >>> 0);
+}
+
+/** 换算成 ticks 并夹在 32 位可表示范围内（0xFFFFFFFF 是「未知」哨兵，不能用） */
+function toTicks(seconds: number, timescale: number): number {
+  return Math.min(Math.max(0, Math.round(seconds * timescale)), UNKNOWN_DURATION - 1);
+}
+
 function boxType(buf: Uint8Array, off: number): string {
   return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
 }
@@ -49,35 +60,63 @@ function walkBoxes(
 /**
  * 把 mux.js 初始化段里的「未知时长」哨兵值替换成真实时长。
  *
- * mux.js 的 `moov` 恒为 `mvhd(0xffffffff)`（`trak` 里 `tkhd` 同样），而它的 mvhd
- * timescale 是 90000 —— 于是任何按 mvhd 读时长的播放器/资源管理器都会得到
- * 0xFFFFFFFF / 90000 ≈ 47721.86s ≈ 13:15:21，即「每集下载出来都是 13 小时多」。
- * 与片源无关，是封装层问题，只能在写出 initSegment 前就地回填。
+ * mux.js 的 `moov` 恒为 `mvhd(0xffffffff)`，`trak` 的 `tkhd`、`mdia` 里的 `mdhd` 同样；
+ * 不改写的话播放器读到的时长是「哨兵值 / 该盒的 timescale」——
+ * - `mvhd`（timescale 90000）：0xFFFFFFFF/90000 ≈ 47721.86s ≈ 13:15:21
+ * - 视频 `mdhd`（timescale 90000）：同上 ≈ 13 小时
+ * - 音频 `mdhd`（timescale 44100）：0xFFFFFFFF/44100 ≈ 97391.55s ≈ **27:03:11**
  *
- * 只处理 version 0（mux.js 实际产物）；version 1 的 8 字节 duration 不改写。
+ * 播放器不一定读 mvhd：有的按音频轨 mdhd 显示总时长，于是「20 分钟的片子显示 27 小时」。
+ * 三个盒都要回填，且 **mdhd 必须用它自己的 timescale**（音频常见 44100，不能套 90000）。
+ *
+ * 只处理 version 0（mux.js 实际产物）；version 1 的 8 字节 duration 也一并改写。
  */
 export function patchInitSegmentDuration(init: Uint8Array, seconds: number): Uint8Array {
   if (!Number.isFinite(seconds) || seconds <= 0) return init;
-  const ticks = Math.min(Math.round(seconds * MOVIE_TIMESCALE), UNKNOWN_DURATION - 1);
+  const movieTicks = toTicks(seconds, MOVIE_TIMESCALE);
+  const movieTicks64 = Math.round(seconds * MOVIE_TIMESCALE);
   // 复制一份：initSegment 由 mux.js 内部生成，直接改可能污染其复用缓冲
   const out = init.slice();
   walkBoxes(out, 0, out.length, (type, payload, boxEnd) => {
     if (type !== 'moov') return;
     walkBoxes(out, payload, boxEnd, (childType, childPayload, childEnd) => {
       if (childType === 'mvhd') {
-        // payload: version(1) flags(3) creation(4) modification(4) timescale(4) duration(4)
-        if (out[childPayload] === 0 && childPayload + 20 <= childEnd) {
-          writeU32(out, childPayload + 16, ticks);
+        // payload: version(1) flags(3) creation(4) modification(4) timescale(4) duration(4|8)
+        const v = out[childPayload];
+        if (v === 0 && childPayload + 20 <= childEnd) {
+          writeU32(out, childPayload + 16, movieTicks);
+        } else if (v === 1 && childPayload + 32 <= childEnd) {
+          writeU64(out, childPayload + 24, movieTicks64);
         }
         return;
       }
       if (childType !== 'trak') return;
       walkBoxes(out, childPayload, childEnd, (leafType, leafPayload, leafEnd) => {
-        if (leafType !== 'tkhd') return;
-        // payload: version(1) flags(3) creation(4) modification(4) track_ID(4) reserved(4) duration(4)
-        if (out[leafPayload] === 0 && leafPayload + 24 <= leafEnd) {
-          writeU32(out, leafPayload + 20, ticks);
+        if (leafType === 'tkhd') {
+          // tkhd 与 mvhd 同用影片时基（90kHz）
+          // payload: version(1) flags(3) creation(4) modification(4) track_ID(4) reserved(4) duration(4|8)
+          const v = out[leafPayload];
+          if (v === 0 && leafPayload + 24 <= leafEnd) {
+            writeU32(out, leafPayload + 20, movieTicks);
+          } else if (v === 1 && leafPayload + 36 <= leafEnd) {
+            writeU64(out, leafPayload + 28, movieTicks64);
+          }
+          return;
         }
+        if (leafType !== 'mdia') return;
+        // mdhd 指的是「本轨道」时长，timescale 因轨而异（音频 44100 / 视频 90000），
+        // 必须读盒内自带的 timescale 再换算，否则音频轨会算出 27 小时
+        walkBoxes(out, leafPayload, leafEnd, (mType, mPayload, mEnd) => {
+          if (mType !== 'mdhd') return;
+          const v = out[mPayload];
+          if (v === 0 && mPayload + 20 <= mEnd) {
+            const timescale = readU32(out, mPayload + 12) || MOVIE_TIMESCALE;
+            writeU32(out, mPayload + 16, toTicks(seconds, timescale));
+          } else if (v === 1 && mPayload + 32 <= mEnd) {
+            const timescale = readU32(out, mPayload + 20) || MOVIE_TIMESCALE;
+            writeU64(out, mPayload + 24, Math.round(seconds * timescale));
+          }
+        });
       });
     });
   });
