@@ -27,6 +27,68 @@ export interface FetchOptions extends RequestInit {
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECT_HOPS = 5;
 
+/**
+ * 创建超时信号，兼容旧版 Android WebView（不提供 AbortSignal.timeout）。
+ * 旧版回退到 AbortController + setTimeout，触发时 reason 为 TimeoutError。
+ */
+export function createTimeoutSignal(ms: number): AbortSignal {
+  const timeoutFn = (
+    AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }
+  ).timeout;
+  if (typeof timeoutFn === 'function') {
+    try {
+      return timeoutFn(ms);
+    } catch {
+      /* 回退到手动实现 */
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort(new DOMException('Timeout', 'TimeoutError'));
+    } catch {
+      // DOMException 不可用时的退化处理
+      controller.abort();
+    }
+  }, ms);
+  // signal 触发（含超时自身）后清除计时器，避免句柄泄漏
+  controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  return controller.signal;
+}
+
+/**
+ * 合并多个 AbortSignal 为「任一中断即中断」的复合信号，兼容旧版 WebView
+ * （不提供 AbortSignal.any）。旧版用 AbortController 监听各信号实现等价语义。
+ */
+export function combineAbortSignals(signals: AbortSignal[]): AbortSignal {
+  const defined = signals.filter((s): s is AbortSignal => !!s);
+  const anyFn = (
+    AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }
+  ).any;
+  if (typeof anyFn === 'function') {
+    try {
+      return anyFn(defined);
+    } catch {
+      /* 回退到手动实现 */
+    }
+  }
+  const controller = new AbortController();
+  for (const s of defined) {
+    if (s.aborted) {
+      controller.abort(s.reason);
+      return controller.signal;
+    }
+    s.addEventListener(
+      'abort',
+      () => {
+        if (!controller.signal.aborted) controller.abort(s.reason);
+      },
+      { once: true }
+    );
+  }
+  return controller.signal;
+}
+
 /** 默认浏览器 UA：部分上游（如 fanmingming、112114 等直播/EPG 源）会拒绝 Node 默认 UA */
 const DEFAULT_UA =
   process.env.USER_AGENT ||
@@ -117,9 +179,9 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   // 原生壳：请求经本地代理发出（免 CORS、原生层跟随重定向、代理层有防盗链头）
   const effectiveUrl = IS_NATIVE_APP ? proxyUrl(url) : url;
   // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const timeoutSignal = createTimeoutSignal(timeoutMs);
   const signal = init.signal
-    ? AbortSignal.any([init.signal, timeoutSignal])
+    ? combineAbortSignals([init.signal, timeoutSignal])
     : timeoutSignal;
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {

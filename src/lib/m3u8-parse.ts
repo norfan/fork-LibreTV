@@ -1,4 +1,5 @@
 import { makeAbsolute, stripAdGroups, documentBaseURI, proxyBaseFor, isProxiedUri } from './m3u8';
+import { LOCAL_PROXY_BASE } from './native-env';
 
 /**
  * m3u8 播放列表解析（预取器与离线下载共用）。
@@ -101,12 +102,33 @@ export interface ParseOptions {
   /** 剔除广告段（URL 特征的中插段 + 片头无特征插入段）；缺省 true */
   stripLeadAd?: boolean;
   /**
-   * 下载等场景拉取走本站代理（/api/proxy 转发上游，规避浏览器直连的 CORS 拦截）。
-   * 代理返回的 m3u8 已被 rewriteM3u8 重写：分片/key 行全部变成同源代理地址，
-   * 因此解析基址也必须用代理地址——否则重写后的相对分片会按源站域名错误绝对化
-   * （源站上并不存在 /api/proxy 路径，下载会打到错误的跨域地址）。
+   * 下载等场景：播放列表与每个分片/密钥都改走**代理**地址
+   * （Web 端同源 /api/proxy，原生壳 127.0.0.1:8964/proxy），
+   * 规避浏览器直连上游的 CORS 拦截。
+   *
+   * 关键：相对地址必须按**上游真实地址**解析，解析出绝对地址后再套代理。
+   * 曾经的实现把相对分片直接拼到代理地址上（代理 URL 的 path 是 /proxy 或 /api/proxy），
+   * 于是 `new URL('seg1.ts', 'http://127.0.0.1:8964/proxy?url=…')`
+   * 得到 `http://127.0.0.1:8964/seg1.ts`——丢了 url 参数，分片全 404，
+   * 表现为下载「一开始就失败」（绝对地址的源站不暴露这个问题）。
    */
   fetchProxy?: boolean;
+}
+
+/** 从代理地址里取回上游原始地址；不是代理地址则返回 null */
+function unwrapProxyUrl(uri: string): string | null {
+  const markers = ['/api/proxy?url=', '/api/proxy/?url=', `${LOCAL_PROXY_BASE}/proxy?url=`];
+  for (const m of markers) {
+    const idx = uri.indexOf(m);
+    if (idx >= 0) {
+      try {
+        return decodeURIComponent(uri.slice(idx + m.length));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 /** 解析播放列表：master 递归选档，media 输出分片清单。fetch 失败 / 超限直接抛错由调用方降级 */
@@ -121,9 +143,21 @@ export async function parseM3u8Playlist(
   // 否则 new URL(相对分片, 相对基址) 抛错，segments[].url 就停留在相对形式，
   // 与 hls.js 按绝对清单地址解析出的同一个分片不再是同一个缓存 key
   const base = makeAbsolute(url, documentBaseURI());
-  // fetchProxy：拉取与解析基址统一用代理地址（见 ParseOptions.fetchProxy 注释）
-  const proxyBase = opts?.fetchProxy && !isProxiedUri(base) ? proxyBaseFor(base) : base;
-  const res = await fetch(proxyBase, { headers: { Accept: '*/*' } });
+  // 上游真实基址：相对分片/子列表/密钥一律相对它解析（代理地址不能做 base）
+  const upstreamBase = unwrapProxyUrl(base) ?? base;
+  // 拉取地址：经代理（同源/本地）拿到 m3u8 文本；已是代理地址则不二次包装
+  const fetchUrl = opts?.fetchProxy && !isProxiedUri(base) ? proxyBaseFor(base) : base;
+  // 输出地址：
+  // - 已是本站代理地址（服务端 rewrite 过的分片行）→ 按**站点**基址绝对化后原样返回，
+  //   不能再套一次代理，也不能按上游基址解析（否则 origin 会变成源站域名，与 hls.js 不一致）；
+  // - 普通相对/绝对地址 → 按**上游**基址解析成上游绝对地址，fetchProxy 时再套代理。
+  const resolve = (u: string): string => {
+    if (isProxiedUri(u)) return makeAbsolute(u, documentBaseURI() ?? base);
+    const abs = makeAbsolute(u, upstreamBase);
+    if (!opts?.fetchProxy) return abs;
+    return isProxiedUri(abs) ? abs : proxyBaseFor(abs);
+  };
+  const res = await fetch(fetchUrl, { headers: { Accept: '*/*' } });
   if (!res.ok) throw new Error(`m3u8 拉取失败：HTTP ${res.status}`);
   // 剔除片头广告段要在统计时长/分片之前做，下载产物才不会带上广告
   const text = opts?.stripLeadAd === false ? await res.text() : stripAdGroups(await res.text());
@@ -145,7 +179,7 @@ export async function parseM3u8Playlist(
       }
       if (!line || line.startsWith('#')) continue;
       if (pending) {
-        const abs = makeAbsolute(line, proxyBase);
+        const abs = resolve(line);
         variants.push({
           url: abs,
           bandwidth: pending.bandwidth,
@@ -171,7 +205,7 @@ export async function parseM3u8Playlist(
     if (line.startsWith('#EXT-X-KEY')) {
       // 取最后一次出现的 KEY（逐段换 key 的源不在支持范围）
       const conf = parseAesConf(line);
-      if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, proxyBase) };
+      if (conf) aesConf = { ...conf, uri: resolve(conf.uri) };
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {
@@ -183,7 +217,7 @@ export async function parseM3u8Playlist(
       continue;
     }
     if (!line || line.startsWith('#')) continue;
-    segments.push({ url: makeAbsolute(line, proxyBase), duration: pendingDuration });
+    segments.push({ url: resolve(line), duration: pendingDuration });
     pendingDuration = 0;
   }
   if (!segments.length) throw new Error('m3u8 未解析到分片');

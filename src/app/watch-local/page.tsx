@@ -5,20 +5,18 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 
 import { Icon } from '@/components/icon';
+import { requestShowDownloadManager } from '@/components/download-manager';
 import { Spinner } from '@/components/states';
 import { formatTime } from '@/lib/utils';
+import { IS_NATIVE_APP, localFileUrl } from '@/lib/native-env';
 
 /**
- * 本地视频播放页（桌面端）：/watch-local?path=<绝对路径>&title=<标题>
- * 通过 libretv-file:// 自定义协议（主进程注册，支持 Range）让 <video> 直接读本地文件，
- * 不经过系统默认播放器；断点续播记在 localStorage（按文件路径分组）。
+ * 本地视频播放页：/watch-local?path=<绝对路径>&title=<标题>
+ * 播放地址按环境生成（见 localFileUrl）：
+ * - 桌面端：libretv-file:// 自定义协议（主进程注册，支持 Range）；
+ * - 手机端：http://localhost/__localfile__?p=...（原生 WebViewClient 进程内读文件，支持 Range）。
+ * 断点续播记在 localStorage（按文件路径分组）。
  */
-
-/** 把本地绝对路径编码为 libretv-file:// URL（base64url，主进程解码） */
-function toLocalFileUrl(filePath: string): string {
-  const b64 = btoa(unescape(encodeURIComponent(filePath))).replace(/\+/g, '-').replace(/\//g, '_');
-  return `libretv-file://play/${b64}`;
-}
 
 function progressKeyOf(filePath: string) {
   return `libretv:local:pos:${filePath}`;
@@ -61,12 +59,35 @@ function WatchLocalContent() {
   const [fileSize, setFileSize] = useState(0);
   const [restored, setRestored] = useState(false);
 
-  const src = filePath ? toLocalFileUrl(filePath) : '';
+  const src = filePath ? localFileUrl(filePath) : '';
 
-  // 文件大小（HEAD 请求经自定义协议取 Content-Length，失败不阻塞播放）
+  // 切换文件（如在下载管理里点另一集）时重置上一部影片的残留状态：
+  // 否则「无法读取该文件」的错误提示、续播提示、进度条位置会带到新视频上
   useEffect(() => {
-    if (!src) return;
+    setError('');
+    setHint('');
+    setRestored(false);
+    setCurrent(0);
+    setDuration(0);
+    setBuffered(0);
+    setFileSize(0);
+    setLoading(Boolean(filePath));
+  }, [filePath]);
+
+  // 文件大小：手机端直接问原生（文件就在本地，比 HEAD 稳）；
+  // 桌面端经自定义协议 HEAD 取 Content-Length。失败都不阻塞播放。
+  useEffect(() => {
+    if (!filePath) return;
     let aborted = false;
+    const nativeStat = (window as unknown as { libretv?: { stat?: (p: string) => Promise<{ exists: boolean; size: number }> } })
+      .libretv?.stat;
+    if (IS_NATIVE_APP && typeof nativeStat === 'function') {
+      void nativeStat(filePath)
+        .then((r) => { if (!aborted && r?.exists && r.size > 0) setFileSize(r.size); })
+        .catch(() => { /* 拿不到大小就算了 */ });
+      return () => { aborted = true; };
+    }
+    if (!src) return;
     fetch(src, { method: 'HEAD' })
       .then((res) => {
         const len = Number(res.headers.get('content-length') || 0);
@@ -74,7 +95,7 @@ function WatchLocalContent() {
       })
       .catch(() => { /* 拿不到大小就算了 */ });
     return () => { aborted = true; };
-  }, [src]);
+  }, [src, filePath]);
 
   // 标签页标题同步（标签栏芯片显示视频名而非路由地址）
   useEffect(() => {
@@ -264,9 +285,22 @@ function WatchLocalContent() {
             </p>
           </div>
           <div className="ml-auto flex items-center gap-2">
-            <button className="btn-ghost btn-sm" onClick={() => void revealInFolder()} title="在资源管理器中定位该文件">
-              在文件夹中显示
+            {/* 下载管理入口：本地播放时可直接切到别的已下载影片，不必先退回首页 */}
+            <button
+              type="button"
+              className="btn-ghost btn-sm shrink-0"
+              onClick={requestShowDownloadManager}
+              title="下载管理（切换播放其它已下载影片）"
+              aria-label="下载管理"
+            >
+              <Icon name="download" className="w-4 h-4" />
+              <span className="hidden sm:inline">下载管理</span>
             </button>
+            {!IS_NATIVE_APP && (
+              <button className="btn-ghost btn-sm" onClick={() => void revealInFolder()} title="在资源管理器中定位该文件">
+                在文件夹中显示
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -325,9 +359,11 @@ function WatchLocalContent() {
                   <button className="btn-ghost btn-sm" onClick={() => { setError(''); setLoading(true); videoRef.current?.load(); }}>
                     重新加载
                   </button>
-                  <button className="btn-ghost btn-sm" onClick={() => void revealInFolder()}>
-                    在文件夹中显示
-                  </button>
+                  {!IS_NATIVE_APP && (
+                    <button className="btn-ghost btn-sm" onClick={() => void revealInFolder()}>
+                      在文件夹中显示
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -471,7 +507,7 @@ function WatchLocalContent() {
             <div className="min-w-0 flex-1">
               <p className="text-xs text-muted break-all" title={filePath}>{filePath}</p>
               <p className="text-[10px] text-faint mt-1">
-                快捷键：空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · F 全屏 · 双击画面全屏
+                {IS_NATIVE_APP ? '双击画面可全屏' : '快捷键：空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · F 全屏 · 双击画面全屏'}
                 {restored ? ' · 播放进度会自动保存，下次打开同一文件可续播' : ''}
               </p>
               {hint && <p className="text-[10px] text-[#2563eb] mt-1">{hint}</p>}

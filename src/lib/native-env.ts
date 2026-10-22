@@ -18,39 +18,15 @@ export const LOCAL_PROXY_PORT = 8964;
 export const LOCAL_PROXY_BASE = `http://127.0.0.1:${LOCAL_PROXY_PORT}`;
 
 /**
- * 是否运行在 iframe 中（即本页面被外壳的多标签 iframe 加载）。
- * 仅顶层外壳窗口才渲染底部标签栏；iframe 内只渲染普通应用内容，避免递归。
- */
-export const IS_IN_FRAME: boolean =
-  typeof window !== 'undefined' &&
-  typeof window.parent !== 'undefined' &&
-  window.parent !== window;
-
-/**
- * 顶层外壳会把自身原生标识回写到 window.__LIBRETV_NATIVE__，
- * 让 iframe 内的同页也能识别为原生壳——iframe 不会注入 Capacitor 桥，
- * 故不能直接靠 window.Capacitor 判断。
- */
-const PARENT_NATIVE =
-  IS_IN_FRAME &&
-  (window.parent as unknown as { __LIBRETV_NATIVE__?: boolean }).__LIBRETV_NATIVE__ === true;
-
-/**
- * 是否运行在 Capacitor 原生壳里（Android APK）。
+ * 是否运行在 Capacitor 原生壳里（Android APK / iOS）。
  * 桌面端 window.libretv 存在但无 Capacitor，不会误判。
- * iframe 内则继承父窗口（外壳）的原生标识。
+ * 应用已改为单页（去掉多标签 iframe），直接在顶层窗口判定即可。
  */
 export const IS_NATIVE_APP: boolean =
-  (typeof window !== 'undefined' &&
-    typeof (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor
-      ?.isNativePlatform === 'function' &&
-    (window as unknown as { Capacitor: { isNativePlatform: () => boolean } }).Capacitor.isNativePlatform()) ||
-  PARENT_NATIVE;
-
-// 把原生标识暴露给子 iframe（同页可访问 window.parent.__LIBRETV_NATIVE__）
-if (typeof window !== 'undefined') {
-  (window as unknown as { __LIBRETV_NATIVE__?: boolean }).__LIBRETV_NATIVE__ = IS_NATIVE_APP;
-}
+  typeof window !== 'undefined' &&
+  typeof (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor
+    ?.isNativePlatform === 'function' &&
+  (window as unknown as { Capacitor: { isNativePlatform: () => boolean } }).Capacitor.isNativePlatform();
 
 /** 桌面端（Electron）判断：窗口桥存在且非 Capacitor */
 export const IS_DESKTOP_APP: boolean =
@@ -91,4 +67,22 @@ export function streamProxyUrl(target: string): string {
   if (!IS_NATIVE_APP) return target;
   if (target.startsWith(`${LOCAL_PROXY_BASE}/live/stream`)) return target;
   return `${LOCAL_PROXY_BASE}/live/stream?url=${encodeURIComponent(target)}`;
+}
+
+/** 本地文件播放路径（由 LibreTVWebViewClient 在原生侧拦截并支持 Range） */
+export const LOCAL_FILE_PATH = '/__localfile__';
+
+/**
+ * 本地已下载文件的播放地址：
+ * - 原生壳（Android）：http://localhost/__localfile__?p=<路径>，由 WebViewClient
+ *   在进程内读文件（真实 Range，可拖进度条）。不能走 file://（WebView 禁读），
+ *   也不能走 Capacitor convertFileSrc（其 Range 实现没 seek，拖动会错位）；
+ * - 桌面端（Electron）：libretv-file://（主进程注册的自定义协议，支持 Range）。
+ */
+export function localFileUrl(filePath: string): string {
+  if (IS_NATIVE_APP) {
+    return `http://localhost${LOCAL_FILE_PATH}?p=${encodeURIComponent(filePath)}`;
+  }
+  const b64 = btoa(unescape(encodeURIComponent(filePath))).replace(/\+/g, '-').replace(/\//g, '_');
+  return `libretv-file://play/${b64}`;
 }

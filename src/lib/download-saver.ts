@@ -24,9 +24,21 @@ export function supportsFileSystemAccess(): boolean {
   return typeof window !== 'undefined' && 'showSaveFilePicker' in window;
 }
 
+/**
+ * 是否存在「原生直写」桥：Electron 主进程（isDesktop）或
+ * Android 原生插件垫片（isNativeFs，见 native-fs.ts）。
+ * 两者都提供 defaultSavePath/openFile/writeFile/closeFile/deleteFile 同一套接口。
+ */
+export function hasNativeWriteBridge(): boolean {
+  if (typeof window === 'undefined') return false;
+  const b = (window as unknown as { libretv?: { isDesktop?: boolean; isNativeFs?: boolean } }).libretv;
+  return !!(b?.isDesktop || b?.isNativeFs);
+}
+
 export function detectSavingCapability(): 'fs-access' | 'memory' {
   // 桌面端（Electron 预加载注入 window.libretv.isDesktop）：走主进程直写桥接，等同磁盘直写
-  if (typeof window !== 'undefined' && (window as unknown as { libretv?: { isDesktop?: boolean } }).libretv?.isDesktop) {
+  // 手机端（Capacitor）：window.libretv 由 native-fs.ts 垫片注入（isNativeFs），同样直写
+  if (hasNativeWriteBridge()) {
     return 'fs-access';
   }
   return supportsFileSystemAccess() ? 'fs-access' : 'memory';
@@ -91,7 +103,7 @@ export async function openDesktopWriteTarget(filePath: string): Promise<SaveTarg
     };
   }).libretv;
   if (!libretv || typeof libretv.openFile !== 'function') {
-    throw new Error('桌面端保存桥接未就绪，请重启应用后重试');
+    throw new Error('本地保存桥接未就绪，请重启应用后重试');
   }
   const fhId = await libretv.openFile(filePath);
   let finished = false;
@@ -124,14 +136,13 @@ export async function openDesktopWriteTarget(filePath: string): Promise<SaveTarg
  * @param preferredPath 桌面端恢复下载时传入已记录的保存路径（复用同一文件，不弹窗也不生成新文件名）
  */
 export async function pickSaveTarget(filename: string, estimatedBytes?: number, preferredPath?: string): Promise<SaveTarget> {
-  // 桌面端（Electron）：经主进程桥接把分片流式直写默认下载目录（安装目录下 download/，无弹窗）
-  const desktop = typeof window !== 'undefined' && (window as unknown as { libretv?: { isDesktop?: boolean } }).libretv?.isDesktop;
-  if (desktop) {
-    const filePath =
-      preferredPath ||
-      (await (window as unknown as {
-        libretv: { defaultSavePath: (name: string) => Promise<string> };
-      }).libretv.defaultSavePath(filename));
+  // 原生直写桥（Electron 主进程 / Android 原生插件）：
+  // 桌面端落到安装目录 download/（无弹窗）；手机端落到 App 专属 Movies/LibreTV/
+  if (hasNativeWriteBridge()) {
+    const bridge = (window as unknown as {
+      libretv: { defaultSavePath: (name: string) => Promise<string> };
+    }).libretv;
+    const filePath = preferredPath || (await bridge.defaultSavePath(filename));
     return openDesktopWriteTarget(filePath);
   }
 

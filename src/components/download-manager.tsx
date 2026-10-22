@@ -56,8 +56,9 @@ async function resolveJobTarget(
     __dlSaveTarget?: { id: string; target: import('@/lib/download-saver').SaveTarget };
   }).__dlSaveTarget;
   if (preset?.id === entry.id) return preset.target;
-  const libretv = (window as unknown as { libretv?: { isDesktop?: boolean } }).libretv;
-  if (libretv?.isDesktop && entry.savedPath) {
+  const libretv = (window as unknown as { libretv?: { isDesktop?: boolean; isNativeFs?: boolean } }).libretv;
+  // 原生直写桥：桌面 Electron（isDesktop）或手机原生插件（isNativeFs）
+  if ((libretv?.isDesktop || libretv?.isNativeFs) && entry.savedPath) {
     try {
       return await openDesktopWriteTarget(entry.savedPath);
     } catch {
@@ -79,8 +80,10 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
   const router = useRouter();
   const [tasks, setTasks] = useState<DownloadTaskEntry[]>([]);
   const [capability, setCapability] = useState<'fs-access' | 'memory'>('memory');
-  /** 桌面端默认下载目录（安装目录下 download/），用于展示与打开 */
+  /** 桌面端默认下载目录（安装目录下 download/）；手机端为 App 专属 Movies/LibreTV/ */
   const [downloadDir, setDownloadDir] = useState('');
+  /** 是否能「打开文件夹」定位文件：仅桌面 Electron（手机端没有资源管理器概念） */
+  const [canReveal, setCanReveal] = useState(false);
   const running = useRef(new Map<string, RunningHandle>());
 
   const refresh = useCallback(() => {
@@ -223,11 +226,19 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
   useEffect(() => {
     if (!isOpen) return;
     setCapability(detectSavingCapability());
-    // 桌面端：拉取默认下载目录并展示（文件默认落到这里，无需弹窗）
+    // 原生直写桥：桌面端拉安装目录 download/；手机端拉 App 专属 Movies/LibreTV/
     const libretv = (window as unknown as {
-      libretv?: { isDesktop?: boolean; downloadDir?: () => Promise<string> };
+      libretv?: {
+        isDesktop?: boolean;
+        isNativeFs?: boolean;
+        downloadDir?: () => Promise<string>;
+        showItemInFolder?: (p: string) => Promise<{ ok?: boolean; error?: string }>;
+      };
     }).libretv;
-    if (libretv?.isDesktop && typeof libretv.downloadDir === 'function') {
+    const useBridge = !!(libretv?.isDesktop || libretv?.isNativeFs);
+    // 「打开文件夹」只有桌面端支持（手机端无资源管理器，传路径给系统也没意义）
+    setCanReveal(!!(libretv?.isDesktop && typeof libretv.showItemInFolder === 'function'));
+    if (useBridge && typeof libretv?.downloadDir === 'function') {
       void libretv.downloadDir().then(setDownloadDir).catch(() => setDownloadDir(''));
     } else {
       setDownloadDir('');
@@ -392,15 +403,17 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
           {downloadDir && (
             <>
               <br />
-              默认下载位置：
+              保存位置：
               <span className="break-all text-muted">{downloadDir}</span>
-              <button
-                type="button"
-                className="ml-1 underline hover:text-content transition-colors"
-                onClick={() => void onRevealDownloadDir()}
-              >
-                打开目录
-              </button>
+              {canReveal && (
+                <button
+                  type="button"
+                  className="ml-1 underline hover:text-content transition-colors"
+                  onClick={() => void onRevealDownloadDir()}
+                >
+                  打开目录
+                </button>
+              )}
             </>
           )}
         </p>
@@ -453,14 +466,16 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
                     >
                       播放
                     </button>
-                    <button
-                      type="button"
-                      className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors"
-                      onClick={() => void onReveal(t)}
-                      title="在资源管理器中定位该文件"
-                    >
-                      文件夹
-                    </button>
+                    {canReveal && (
+                      <button
+                        type="button"
+                        className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors"
+                        onClick={() => void onReveal(t)}
+                        title="在资源管理器中定位该文件"
+                      >
+                        文件夹
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="px-2 py-1 rounded bg-chip hover:bg-danger/20 hover:text-danger text-xs text-content transition-colors"

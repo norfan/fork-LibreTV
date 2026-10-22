@@ -56,12 +56,15 @@ function HomeContent() {
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
   const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
-  /** 中文输入法组合输入进行中：期间不回写受控值，避免把拼音候选重置、导致「打不进字」 */
-  const isComposingRef = useRef(false);
+  // 搜索框改为非受控（defaultValue + ref）：React 不回写受控值，中文输入法组合期间
+  // 不会被打断，Android WebView/Gboard 上可正常上屏；提交时直接读 DOM 真实值。
 
-  // URL 驱动搜索：?s= 变化时回填输入框
+  // URL 驱动搜索：?s= 变化时回填输入框（非受控，需同时同步 DOM 值与 UI 状态）
   useEffect(() => {
-    if (urlQuery) setInput(urlQuery);
+    if (urlQuery) {
+      if (inputRef.current) inputRef.current.value = urlQuery;
+      setInput(urlQuery);
+    }
   }, [urlQuery]);
 
   // 源名回显：失败/停用提示里显示友好名称而非裸 key
@@ -143,6 +146,7 @@ function HomeContent() {
   };
 
   const pickHistory = (text: string) => {
+    if (inputRef.current) inputRef.current.value = text;
     setInput(text);
     searchHistory.close();
     runSearch(text);
@@ -207,7 +211,7 @@ function HomeContent() {
               className="w-full"
               onSubmit={(e) => {
                 e.preventDefault();
-                runSearch(input);
+                runSearch(inputRef.current?.value ?? '');
               }}
             >
               {/* 输入框与搜索按钮合并为一个胶囊：内部无边框，焦点态由容器统一表达；
@@ -230,19 +234,12 @@ function HomeContent() {
                   ref={inputRef}
                   className="flex-1 min-w-0 pr-2 bg-transparent text-sm text-content placeholder:text-faint focus:outline-none"
                   placeholder="输入影片名称..."
-                  value={input}
+                  defaultValue={urlQuery}
                   maxLength={100}
+                  // 非受控：onChange 仅同步 UI 状态（清空按钮/历史过滤），不回写受控值，
+                  // 因此中文输入法组合期间不会被 React 打断，IME 可正常上屏
                   onChange={(e) => {
-                    // 组合输入（中文/日文等输入法上屏过程）期间不回写，避免重置候选框导致无法输入
-                    if (!isComposingRef.current) setInput(e.target.value);
-                    searchHistory.resetActive();
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={(e) => {
-                    isComposingRef.current = false;
-                    setInput((e.currentTarget as HTMLInputElement).value);
+                    setInput(e.target.value);
                     searchHistory.resetActive();
                   }}
                   onFocus={searchHistory.onFocus}
@@ -263,6 +260,7 @@ function HomeContent() {
                     type="button"
                     className="shrink-0 self-center mr-1 p-1.5 rounded-full text-faint hover:text-content hover:bg-hover transition-colors"
                     onClick={() => {
+                      if (inputRef.current) inputRef.current.value = '';
                       setInput('');
                       searchHistory.resetActive();
                       inputRef.current?.focus();
@@ -432,6 +430,7 @@ function HomeContent() {
         {!urlQuery && (
           <RecommendSection
             onPick={(title) => {
+              if (inputRef.current) inputRef.current.value = title;
               setInput(title);
               runSearch(title);
             }}

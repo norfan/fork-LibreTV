@@ -11,4 +11,14 @@ vitest-results.json
 .mimosa/
 .zcode/
 .codebuddy/
+.workbuddy/
 generated-images/
+
+# Android 原生壳（本机打包用，暂不入库；APK 走 GitHub Release 分发）
+/android/
+
+# 构建与分发产物
+/build/
+/dist/
+/release/
+scripts/proxy-log.txt

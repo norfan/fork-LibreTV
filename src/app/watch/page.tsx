@@ -17,7 +17,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
-import { enqueueDownload } from '@/components/download-manager';
+import { enqueueDownload, requestShowDownloadManager } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
@@ -226,6 +226,17 @@ function WatchContent() {
             </button>
             <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
               切换资源
+            </button>
+            {/* 下载管理入口：在播放页直接打开抽屉，切换播放已下载的影片（手机上只留图标，避免顶栏拥挤） */}
+            <button
+              type="button"
+              className="btn-ghost btn-sm shrink-0"
+              onClick={requestShowDownloadManager}
+              title="下载管理（可切换播放已下载的影片）"
+              aria-label="下载管理"
+            >
+              <Icon name="download" className="w-4 h-4" />
+              <span className="hidden sm:inline">下载管理</span>
             </button>
           </div>
         </div>

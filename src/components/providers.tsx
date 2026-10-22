@@ -9,6 +9,7 @@ import { GlobalDownloadManager } from './download-manager';
 import { useAppStore, hydrateLiveProbeResults } from '@/lib/store';
 import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
 import { applyEnvPresets } from '@/lib/subscription-sync';
+import { installNativeFsBridge } from '@/lib/native-fs';
 
 export function Providers({ children }: { children: ReactNode }) {
   const [queryClient] = useState(
@@ -23,6 +24,9 @@ export function Providers({ children }: { children: ReactNode }) {
   // store 配置了 skipHydration：等挂载后再读 localStorage，
   // 保证 hydration 阶段客户端与服务端渲染结果一致。
   useEffect(() => {
+    // 手机端：把原生文件插件适配成 window.libretv（下载落盘/删除/播放共用同一套逻辑）。
+    // 必须早于任何下载操作，故放在最前面且非阻塞（插件缺失时内部只告警）。
+    installNativeFsBridge();
     // 先等持久化状态恢复，再拉服务端下发数据：
     // 避免 setEnvSources/setLiveEnvSources 的勾选合并发生在 rehydrate 之前被覆盖
     Promise.resolve(useAppStore.persist.rehydrate())

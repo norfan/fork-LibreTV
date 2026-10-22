@@ -20,8 +20,8 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
   const [query, setQuery] = useState('');
   // 与首页搜索框共用同一套「最近搜索」下拉逻辑
   const searchHistory = useSearchHistory(query);
-  /** 中文输入法组合输入进行中：避免受控值被重置导致无法输入 */
-  const isComposingRef = useRef(false);
+  // 顶栏搜索框同样改为非受控（见首页说明）：用 ref 读取真实输入值
+  const queryRef = useRef<HTMLInputElement>(null);
 
   const submitSearch = (text: string) => {
     const q = sanitizeSearchQuery(text);
@@ -33,6 +33,7 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
   };
 
   const pickHistory = (text: string) => {
+    if (queryRef.current) queryRef.current.value = text;
     setQuery(text);
     submitSearch(text);
   };
@@ -51,11 +52,12 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
               className="flex-1 max-w-xl hidden sm:block"
               onSubmit={(e) => {
                 e.preventDefault();
-                submitSearch(query);
+                submitSearch(queryRef.current?.value ?? '');
               }}
             >
               <div ref={searchHistory.containerRef} className="relative">
                 <input
+                  ref={queryRef}
                   className={cn(
                     'input w-full h-9',
                     // 展开时：上圆角与外框沿用聚焦样式，底边改为内部分隔线，与下拉拼成同一面板
@@ -64,18 +66,11 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
                   )}
                   aria-label="搜索影片"
                   placeholder="搜索影片..."
-                  value={query}
+                  defaultValue=""
                   maxLength={100}
+                  // 非受控：不回写受控值，中文输入法组合期间不被打断
                   onChange={(e) => {
-                    if (!isComposingRef.current) setQuery(e.target.value);
-                    searchHistory.resetActive();
-                  }}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={(e) => {
-                    isComposingRef.current = false;
-                    setQuery((e.currentTarget as HTMLInputElement).value);
+                    setQuery(e.target.value);
                     searchHistory.resetActive();
                   }}
                   onFocus={searchHistory.onFocus}

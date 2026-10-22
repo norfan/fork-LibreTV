@@ -1,6 +1,7 @@
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import { StreamingTransmuxer } from './mp4-transmuxer';
 import { IS_NATIVE_APP, proxyUrl } from './native-env';
+import { combineAbortSignals, createTimeoutSignal } from './fetch-utils';
 
 /**
  * 整集离线下载：
@@ -82,7 +83,7 @@ export async function clearDownloadChunks(taskId: string): Promise<void> {
 async function fetchSegment(rawUrl: string, signal: AbortSignal): Promise<ArrayBuffer> {
   // 原生壳：分片经本地透传代理（m3u8 由代理重写后 url 已是本地地址，此处幂等）
   const url = IS_NATIVE_APP ? proxyUrl(rawUrl) : rawUrl;
-  const res = await fetch(url, { signal: AbortSignal.any([AbortSignal.timeout(SEGMENT_TIMEOUT_MS), signal]), headers: { Accept: '*/*' } });
+  const res = await fetch(url, { signal: combineAbortSignals([createTimeoutSignal(SEGMENT_TIMEOUT_MS), signal]), headers: { Accept: '*/*' } });
   if (!res.ok) throw new Error(`分片 HTTP ${res.status}`);
   return res.arrayBuffer();
 }
@@ -190,9 +191,14 @@ async function runDownloadJobInner(opts: DownloadJobOptions): Promise<void> {
   report(0, total, 'downloading');
 
   // —— AES key 预取 ——
+  // 原生壳必须经本地代理拉 key：key 是上游绝对地址，WebView 直连会被 CORS 拦
+  // （与分片同理），否则加密源一律报「解密密钥加载失败」。
   let aesKey: ArrayBuffer | undefined;
   if (parsed.aesConf) {
-    const res = await fetch(parsed.aesConf.uri, { signal });
+    const keyUrl = IS_NATIVE_APP ? proxyUrl(parsed.aesConf.uri) : parsed.aesConf.uri;
+    const res = await fetch(keyUrl, {
+      signal: combineAbortSignals([createTimeoutSignal(SEGMENT_TIMEOUT_MS), signal]),
+    });
     if (!res.ok) throw new Error(`解密密钥加载失败：HTTP ${res.status}`);
     aesKey = await res.arrayBuffer();
   }
