@@ -8,15 +8,16 @@
  *   3. ANDROID_BUILD=1 next build（静态导出 → out/）
  *   4. 恢复 src/app/api（finally 保证，即使构建失败也不留破损工作区）
  *   5. npx cap sync android（拷贝 out/ → android assets + 生成 capacitor gradle 配置）
- *   6. ./gradlew assembleDebug（+ assembleRelease）
+ *   6. ./gradlew assembleDebug（--release 时改为 assembleRelease）
  *
  * 用法：node scripts/build-android.mjs [--no-build] [--release]
  *   --no-build  跳过 next build（产物已在 out/，只同步打包）
- *   --release   同时打 release 包（未签名，需自行配置 keystore）
+ *   --release   只打 release 包（用本机 debug keystore 签名，可覆盖安装已有包）
  */
 
 import { execSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -336,10 +337,9 @@ async function main() {
 
     // —— 6. gradle 打包 ——
     const gradle = process.platform === 'win32' ? 'gradlew.bat' : './gradlew';
-    run(`${gradle} :app:assembleDebug --console=plain`, { cwd: path.join(ROOT, 'android') });
-    if (WITH_RELEASE) {
-      run(`${gradle} :app:assembleRelease --console=plain`, { cwd: path.join(ROOT, 'android') });
-    }
+    // --release 时只打 release：debug 包仅用于本机联调，验证包统一走 release
+    const task = WITH_RELEASE ? ':app:assembleRelease' : ':app:assembleDebug';
+    run(`${gradle} ${task} --console=plain`, { cwd: path.join(ROOT, 'android') });
   } finally {
     // —— 4. 恢复 route handler（任何退出路径都执行；movedDirs 实时记录，异常也保真）——
     if (movedDirs.length > 0) {
@@ -348,9 +348,27 @@ async function main() {
     }
   }
 
-  log('完成。产物：android/app/build/outputs/apk/debug/app-debug.apk');
-  if (WITH_RELEASE) {
-    log('release：android/app/build/outputs/apk/release/app-release-unsigned.apk（未签名）');
+  // —— 产物 ——
+  // release 已在 build.gradle 用本机 debug keystore 签名（详见 signingConfigs 注释），
+  // 因此文件名是 app-release.apk 而不是 app-release-unsigned.apk。
+  const apkRel = WITH_RELEASE
+    ? 'android/app/build/outputs/apk/release/app-release.apk'
+    : 'android/app/build/outputs/apk/debug/app-debug.apk';
+  const apkAbs = path.join(ROOT, apkRel);
+  log(`完成。产物：${apkRel}`);
+
+  // 顺手放一份到桌面，便于直接拖进模拟器/手机安装
+  if (fs.existsSync(apkAbs)) {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+    const dest = path.join(os.homedir(), 'Desktop', `LibreTV-${WITH_RELEASE ? 'release' : 'debug'}-${stamp}.apk`);
+    try {
+      fs.copyFileSync(apkAbs, dest);
+      log(`已复制到桌面：${dest}`);
+    } catch (e) {
+      log(`复制到桌面失败（不影响构建）：${e.message || e}`);
+    }
   }
 }
 
