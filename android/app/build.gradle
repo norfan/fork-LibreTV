@@ -9,8 +9,10 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         // 每次对外发验证包都递增 versionCode：部分 ROM 的安装器会拒绝
         // 与已装版本相同的 versionCode，递增后可直接覆盖升级、保留应用数据
-        versionCode 2
-        versionName "1.0.1"
+        versionCode 3
+        // 与上游/Release 标签保持同一主版本（2.16.12），Android 壳的构建序号
+        // 由 Release 标签的 -android.N 后缀表达
+        versionName "2.16.12"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
