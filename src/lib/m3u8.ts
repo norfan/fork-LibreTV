@@ -324,6 +324,71 @@ function stripLeadingDisc(content: string): string {
 }
 
 /**
+ * 取一组分片的「目录指纹」：origin + path 前两级。
+ * 用来判断片尾短段是不是另一批上传的内容（源站常把广告单独放一个目录）。
+ * 相对路径（原生壳拿到的是上游原文）按占位 origin 解析，只比较 path 层级；
+ * 已被本站代理改写过的绝对地址会得到同一个指纹，于是判定失效——
+ * 这是有意的保守降级：宁可留着广告，也不能误删正片。
+ */
+function groupDirKey(lines: string[], g: AdGroupScan): string {
+  for (let i = g.start; i < g.end; i++) {
+    const t = lines[i].trim();
+    if (!t || t.startsWith('#')) continue;
+    try {
+      const u = new URL(t, 'https://local.invalid');
+      const parts = u.pathname.split('/').filter(Boolean);
+      // 只有文件名、没有目录层级（如 0000312.ts）时指纹为空 → 判据失效，保守不剔除
+      if (parts.length < 2) return '';
+      return `${u.origin}/${parts.slice(0, 2).join('/')}`;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/**
+ * 剔除**片尾**的短广告段。
+ *
+ * `stripInterstitialAdGroups` 要求「前后都有长邻段」，最后一段天然没有 next，
+ * 于是片尾广告（实测《指环王：力量之戒 第三季》第 1 集末尾 17.5 秒，
+ * 内容是博彩推广、竖屏画面，且分片在另一个上传目录 `/20261119/…`）会被漏掉。
+ *
+ * 判据全部成立才剔除，缺一不可：
+ * 1. 是最后一组、组前有 DISCONTINUITY；
+ * 2. 时长 ≤ 30s（正片结尾通常不会这么短又独立成组）；
+ * 3. 前一组 ≥ 120s（防止「全片都是短段」的源）；
+ * 4. 该组分片目录与前一组**不同**——同目录的短尾段可能真是正片结尾，必须放过。
+ */
+function stripTrailingAdGroup(m3u8Content: string): string {
+  if (!m3u8Content) return '';
+  const lines = m3u8Content.split('\n');
+  const isDisc = (l: string) => l.trim() === '#EXT-X-DISCONTINUITY';
+  const isSegment = (l: string) => {
+    const t = l.trim();
+    return t !== '' && !t.startsWith('#');
+  };
+  const groups = scanGroups(lines, isDisc, isSegment);
+  if (groups.length < 2) return m3u8Content;
+  const last = groups[groups.length - 1];
+  const prev = groups[groups.length - 2];
+  if (last.count === 0 || last.discLine < 0) return m3u8Content;
+  if (last.seconds <= 0 || last.seconds > INTERSTITIAL_MAX_SECONDS) return m3u8Content;
+  if (prev.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) return m3u8Content;
+  const lastDir = groupDirKey(lines, last);
+  const prevDir = groupDirKey(lines, prev);
+  if (!lastDir || !prevDir || lastDir === prevDir) return m3u8Content;
+
+  const kept = lines.filter((l, i) => {
+    if (i === last.discLine) return false;
+    if (i < last.start || i >= last.end) return true;
+    const t = l.trim();
+    return t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP');
+  });
+  return kept.join('\n');
+}
+
+/**
  * 广告过滤总入口（播放 loader 与下载解析共用），按可靠度依次：
  * 1. URL 特征中插段（adjump 等，任意位置）；
  * 2. 长正片段之间的超短插入段（纯时长型中插广告）；
@@ -332,5 +397,9 @@ function stripLeadingDisc(content: string): string {
  */
 export function stripAdGroups(m3u8Content: string): string {
   if (!m3u8Content) return '';
-  return stripLeadingDisc(stripLeadAdGroup(stripInterstitialAdGroups(stripMarkedAdGroups(m3u8Content))));
+  return stripLeadingDisc(
+    stripTrailingAdGroup(
+      stripLeadAdGroup(stripInterstitialAdGroups(stripMarkedAdGroups(m3u8Content)))
+    )
+  );
 }

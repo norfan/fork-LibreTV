@@ -14,6 +14,13 @@ import muxjs from 'mux.js';
 const MOVIE_TIMESCALE = 90_000;
 /** ISO BMFF 的「时长未知」哨兵值 */
 const UNKNOWN_DURATION = 0xffffffff;
+/**
+ * 判定「时间轴倒退」的容忍阈值（fronti，按 90kHz 折算 1 秒）。
+ * 源站的 PTS 常有几十毫秒的抖动，若把微小回退也当断点处理，
+ * 会把本该原样保留的分片强行对齐，反而制造出重复 DTS。
+ * 真实的 `#EXT-X-DISCONTINUITY` 拼接是整段 PTS 基准不同，回退幅度以千秒计。
+ */
+const RETIME_TOLERANCE_TICKS = MOVIE_TIMESCALE;
 
 function readU32(buf: Uint8Array, off: number): number {
   return ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
@@ -24,6 +31,11 @@ function writeU32(buf: Uint8Array, off: number, value: number): void {
   buf[off + 1] = (value >>> 16) & 0xff;
   buf[off + 2] = (value >>> 8) & 0xff;
   buf[off + 3] = value & 0xff;
+}
+
+/** 读 64 位无符号（version 1 的 tfdt）；超过 2^53 的精度损失对时间戳可忽略 */
+function readU64(buf: Uint8Array, off: number): number {
+  return readU32(buf, off) * 0x1_0000_0000 + readU32(buf, off + 4);
 }
 
 /** 写 64 位无符号（version 1 头的 8 字节 duration） */
@@ -55,6 +67,95 @@ function walkBoxes(
     visit(boxType(buf, off + 4), off + 8, off + size);
     off += size;
   }
+}
+
+/** 一个 moof 里某个 track 的时间轴信息 */
+interface TrackFragment {
+  trackId: number;
+  /** baseMediaDecodeTime 在缓冲区里的偏移 */
+  tfdtPtr: number;
+  tfdtVersion: number;
+  /** 原始 baseMediaDecodeTime（ticks） */
+  dts: number;
+  /** 本片段该 track 的总时长（ticks）；解析不出时为 0 */
+  duration: number;
+}
+
+/**
+ * 扫描一个 fMP4 片段（moof+mdat）里各 track 的 tfdt 与总时长。
+ *
+ * 为什么需要自己算时长：HLS 允许用 `#EXT-X-DISCONTINUITY` 把两段不同来源的
+ * 内容拼在一个播放列表里（实测《指环王：力量之戒 第三季》第 1 集就是前 2214 片
+ * 一批、末尾 4 片另一批）。两批的 PTS 基准毫无关系，直接沿用原始时间戳会让
+ * 音视频 DTS 在拼接处倒退（197409600 → 128090），播放器 seek 到尾部失败、
+ * 时间轴错乱。按「上一片结束 + 本片时长」重新推进即可完全避开。
+ */
+function scanTrackFragments(buf: Uint8Array): TrackFragment[] {
+  const out: TrackFragment[] = [];
+  walkBoxes(buf, 0, buf.length, (type, payload, boxEnd) => {
+    if (type !== 'moof') return;
+    walkBoxes(buf, payload, boxEnd, (trafType, trafPayload, trafEnd) => {
+      if (trafType !== 'traf') return;
+      let trackId = 0;
+      let tfdtPtr = -1;
+      let tfdtVersion = 0;
+      let dts = 0;
+      let duration = 0;
+      /** tfhd 的默认采样时长，trun 未逐样本给出时用它兜底 */
+      let defaultSampleDuration = 0;
+      walkBoxes(buf, trafPayload, trafEnd, (leaf, p, e) => {
+        if (leaf === 'tfhd') {
+          const flags = (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3];
+          trackId = readU32(buf, p + 4);
+          let o = p + 8;
+          if (flags & 0x01) o += 8; // base_data_offset
+          if (flags & 0x02) o += 4; // sample_description_index
+          if (flags & 0x08) {
+            if (o + 4 <= e) defaultSampleDuration = readU32(buf, o);
+            o += 4;
+          }
+          return;
+        }
+        if (leaf === 'tfdt') {
+          tfdtVersion = buf[p];
+          tfdtPtr = p + 4;
+          dts = tfdtVersion === 1 ? readU64(buf, p + 4) : readU32(buf, p + 4);
+          return;
+        }
+        if (leaf === 'trun') {
+          const flags = (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3];
+          const count = readU32(buf, p + 4);
+          let o = p + 8;
+          if (flags & 0x01) o += 4; // data_offset
+          if (flags & 0x04) o += 4; // first_sample_flags
+          const perSample =
+            ((flags & 0x100) ? 4 : 0) +
+            ((flags & 0x200) ? 4 : 0) +
+            ((flags & 0x400) ? 4 : 0) +
+            ((flags & 0x800) ? 4 : 0);
+          if (flags & 0x100) {
+            // 逐样本 duration：本片段时长 = 各样本之和
+            for (let i = 0; i < count && o + 4 <= e; i++) {
+              duration += readU32(buf, o);
+              o += perSample;
+            }
+          } else {
+            // 未逐样本给出：用 tfhd 的默认值 × 样本数
+            duration += defaultSampleDuration * count;
+          }
+        }
+      });
+      if (tfdtPtr < 0) return;
+      out.push({ trackId, tfdtPtr, tfdtVersion, dts, duration });
+    });
+  });
+  return out;
+}
+
+/** 回写 baseMediaDecodeTime（与读入时保持同版本宽度） */
+function writeBaseMediaDecodeTime(buf: Uint8Array, ptr: number, version: number, value: number): void {
+  if (version === 1) writeU64(buf, ptr, value);
+  else writeU32(buf, ptr, value >>> 0);
 }
 
 /**
@@ -126,6 +227,18 @@ export function patchInitSegmentDuration(init: Uint8Array, seconds: number): Uin
 export interface StreamingTransmuxerOptions {
   /** 整集真实时长（秒）；用于回填 moov 时长，缺省则保留「未知时长」哨兵值 */
   durationSeconds?: number;
+  /**
+   * 断点续传：目标文件开头已经有 init 段（moov），本次只追加 moof/mdat。
+   * 置 true 时丢弃 mux.js 首包里的 initSegment，否则文件中间会再插一份 moov。
+   */
+  skipInit?: boolean;
+  /**
+   * 续传起点在整集中的时间（秒），即目标文件已写入内容的时长。
+   * 用于把续传首片的时间轴对齐到文件末尾——源站可能用 `#EXT-X-DISCONTINUITY`
+   * 拼接不同批次的内容，原始 PTS 与前面的部分毫无关系，不重排就会导致
+   * 播放器时间轴倒退。
+   */
+  startSeconds?: number;
 }
 
 export class StreamingTransmuxer {
@@ -136,6 +249,21 @@ export class StreamingTransmuxer {
   private writeChain: Promise<void> = Promise.resolve();
   private writeError: Error | undefined;
   private durationSeconds: number | undefined;
+  private startSeconds: number | undefined;
+  /**
+   * 每个 track 的时间轴修正量（ticks）。默认 0——**正常源不改一个字节**，
+   * 只有检测到 baseMediaDecodeTime 倒退（`#EXT-X-DISCONTINUITY` 拼接了另一批
+   * 不同 PTS 基准的内容）时才把该 track 整体后移，使其接上前一片。
+   */
+  private offset = new Map<number, number>();
+  /** 各 track 上一片结束时的 ticks（= 起点 + 本片时长） */
+  private trackEnd = new Map<number, number>();
+  /** 各 track 最近一次测得的片段时长（ticks），时长解析失败时兜底 */
+  private lastDuration = new Map<number, number>();
+  /** 当前 push 的分片时长（秒），仅用于续传首片反推 track timescale */
+  private pendingSegmentSeconds = 0;
+  /** 当前分片是否紧跟一个 DISCONTINUITY：是则强制接在上一片末尾 */
+  private pendingDiscontinuity = false;
 
   constructor(
     writer?: { write(data: Uint8Array): Promise<void> },
@@ -143,9 +271,13 @@ export class StreamingTransmuxer {
   ) {
     this.writer = writer;
     this.durationSeconds = options?.durationSeconds;
+    this.startSeconds = options?.startSeconds;
+    // 续传时文件头已有 init 段，后续只追加媒体片段
+    this.initWritten = options?.skipInit === true;
     this.transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: true });
     this.transmuxer.on('data', (segment: any) => {
       const media = new Uint8Array(segment.data);
+      this.retimeFragment(media);
       const data: Uint8Array = this.initWritten
         ? media
         : concat(
@@ -164,6 +296,55 @@ export class StreamingTransmuxer {
     });
   }
 
+  /**
+   * 修正一个 fMP4 片段的时间轴（必要时原地改写 tfdt）。
+   *
+   * 策略是「默认不动，只救倒退」：
+   * - 正常源的 PTS 连续，`offset` 恒为 0，输出与 mux.js 原始产物完全一致，
+   *   不会引入任何新的时间戳偏差；
+   * - 遇到 `#EXT-X-DISCONTINUITY`（源把两批不同来源的内容拼在一个列表里，
+   *   实测 PTS 从 197409600 直接跌回 128090）时，把该 track 后续所有分片
+   *   整体后移，让它们接在上一片结束处——否则音视频 DTS 倒退，
+   *   播放器 seek 到尾部失败、时间轴错乱；
+   * - 续传首片没有「上一片」可参照，用目标文件已写时长 × 该 track 的 timescale
+   *   （由「本片 ticks 时长 / 本片 EXTINF 秒数」反推，误差 < 0.1%）落位。
+   */
+  private retimeFragment(media: Uint8Array): void {
+    const frags = scanTrackFragments(media);
+    if (!frags.length) return;
+    const segSeconds = this.pendingSegmentSeconds;
+    for (const f of frags) {
+      const off = this.offset.get(f.trackId) ?? 0;
+      const prevEnd = this.trackEnd.get(f.trackId);
+      let target = f.dts + off;
+      // 该 track 的 timescale：本片 ticks 时长 / 本片 EXTINF 秒数
+      // （视频恒 90000；音频 44100/48000，与 mux.js 的 mdhd 一致）
+      const timescale =
+        f.duration > 0 && segSeconds > 0 ? f.duration / segSeconds : RETIME_TOLERANCE_TICKS;
+
+      // 续传首片：把时间轴对齐到文件已有内容的末尾
+      if (prevEnd === undefined && this.startSeconds && segSeconds > 0 && f.duration > 0) {
+        target = Math.round(this.startSeconds * timescale);
+        this.offset.set(f.trackId, target - f.dts);
+      } else if (
+        prevEnd !== undefined &&
+        // 显式断点：源声明的分段边界，或广告段被剔除后留下的边界——
+        // 此时原始 PTS 可能比累计时间轴「超前」（广告时长被挖掉）也可能「倒退」
+        // （另一批内容的 PTS 基准），两种都要拉回到上一片末尾，
+        // 否则前者留下十几秒黑屏、后者让音视频 DTS 倒退。
+        (this.pendingDiscontinuity || target < prevEnd - timescale)
+      ) {
+        this.offset.set(f.trackId, off + (prevEnd - target));
+        target = prevEnd;
+      }
+
+      if (target !== f.dts) writeBaseMediaDecodeTime(media, f.tfdtPtr, f.tfdtVersion, target);
+      const dur = f.duration > 0 ? f.duration : (this.lastDuration.get(f.trackId) ?? 0);
+      if (f.duration > 0) this.lastDuration.set(f.trackId, f.duration);
+      this.trackEnd.set(f.trackId, target + dur);
+    }
+  }
+
   setWriter(writer: { write(data: Uint8Array): Promise<void>; close?(): Promise<void>; abort?(): Promise<void> }): void {
     this.writer = writer;
   }
@@ -172,8 +353,14 @@ export class StreamingTransmuxer {
     return this.segmentCount;
   }
 
-  /** push 一个 TS 分片并立刻 flush 出 fMP4 片段 */
-  async pushAndTransmux(tsData: Uint8Array): Promise<void> {
+  /**
+   * push 一个 TS 分片并立刻 flush 出 fMP4 片段。
+   * @param segmentSeconds 该分片的 EXTINF 时长（秒）
+   * @param discontinuity 该分片紧跟 `#EXT-X-DISCONTINUITY`（分段边界）
+   */
+  async pushAndTransmux(tsData: Uint8Array, segmentSeconds = 0, discontinuity = false): Promise<void> {
+    this.pendingSegmentSeconds = segmentSeconds;
+    this.pendingDiscontinuity = discontinuity;
     this.transmuxer.push(tsData);
     this.transmuxer.flush();
     await this.writeChain;

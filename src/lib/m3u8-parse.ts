@@ -16,6 +16,20 @@ export interface ParsedSegment {
   url: string;
   /** EXTINF 时长（秒）；缺失时为 0 */
   duration: number;
+  /**
+   * 该分片自身的加密配置；**undefined 表示不加密**。
+   *
+   * 必须逐片携带：HLS 允许中途用 `#EXT-X-KEY:METHOD=NONE` 切回明文，也允许多次
+   * 换 key。早期实现只保留「最后一次出现的 KEY」，于是把 NONE 当成「忽略这一行」，
+   * 让明文分片继续套用前面的 AES 密钥——实测《指环王：力量之戒 第三季》第 1 集
+   * 末尾 4 片即如此（列表里明确写着 METHOD=NONE），解密必然抛 OperationError，
+   * 整集永远卡在最后一个断点。
+   */
+  aesConf?: AesConf;
+  /** 该分片之前出现 `#EXT-X-DISCONTINUITY`：时间轴在此断开，需重排时间戳 */
+  discontinuity: boolean;
+  /** 该分片在全集中的起始时间（秒）：前面所有 EXTINF 之和，用于断开处对齐时间轴 */
+  startTime: number;
 }
 
 export interface ParsedVariant {
@@ -35,7 +49,11 @@ export interface ParsedPlaylist {
   /** master 播放列表时非空（已按 preferredHeight 选档） */
   variants?: ParsedVariant[];
   segments: ParsedSegment[];
-  /** AES-128 解密参数；method=NONE 时为 undefined */
+  /**
+   * 列表中**第一个**加密配置（兼容旧调用方）。
+   * 需要逐片精度时请读 `segments[i].aesConf`——中途 METHOD=NONE / 换 key 的源
+   * 只有逐片字段才准确。
+   */
   aesConf?: AesConf;
   /** 出现 EXT-X-BYTERANGE：分片为原文件切片，无法独立缓存，该集禁用缓存 */
   byterange: boolean;
@@ -196,16 +214,36 @@ export async function parseM3u8Playlist(
 
   // —— media：分片 / 时长 / AES / BYTERANGE ——
   const segments: ParsedSegment[] = [];
-  let aesConf: AesConf | undefined;
+  /** 第一个出现过的加密配置，仅用于兼容 `ParsedPlaylist.aesConf` */
+  let firstAesConf: AesConf | undefined;
+  /** 当前生效的密钥：`METHOD=NONE` 必须把它清空，否则后续明文分片会被强行解密 */
+  let currentAes: AesConf | undefined;
   let byterange = false;
   let pendingDuration = 0;
+  /** 遇到 #EXT-X-DISCONTINUITY 后，下一个分片标记为时间轴断开点 */
+  let pendingDiscontinuity = false;
+  /** 已累计分片时长，用于给断开点算出正确的时间轴起点 */
+  let elapsed = 0;
   const mediaSequence = parseInt(text.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1] || '0', 10) || 0;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-KEY')) {
-      // 取最后一次出现的 KEY（逐段换 key 的源不在支持范围）
-      const conf = parseAesConf(line);
-      if (conf) aesConf = { ...conf, uri: resolve(conf.uri) };
+      // METHOD=NONE 表示「从这里开始不加密」——必须清空当前密钥。
+      // 早期实现忽略该行，导致明文分片沿用前一个 AES 配置。
+      const method = line.match(/METHOD=([^,]+)/)?.[1];
+      if (!method || method.toUpperCase() === 'NONE') {
+        currentAes = undefined;
+      } else {
+        const conf = parseAesConf(line);
+        if (conf) {
+          currentAes = { ...conf, uri: resolve(conf.uri) };
+          if (!firstAesConf) firstAesConf = currentAes;
+        }
+      }
+      continue;
+    }
+    if (line === '#EXT-X-DISCONTINUITY') {
+      pendingDiscontinuity = true;
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {
@@ -217,13 +255,21 @@ export async function parseM3u8Playlist(
       continue;
     }
     if (!line || line.startsWith('#')) continue;
-    segments.push({ url: resolve(line), duration: pendingDuration });
+    segments.push({
+      url: resolve(line),
+      duration: pendingDuration,
+      aesConf: currentAes,
+      discontinuity: pendingDiscontinuity,
+      startTime: elapsed,
+    });
+    elapsed += pendingDuration;
+    pendingDiscontinuity = false;
     pendingDuration = 0;
   }
   if (!segments.length) throw new Error('m3u8 未解析到分片');
   return {
     segments,
-    aesConf,
+    aesConf: firstAesConf,
     byterange,
     totalDuration: segments.reduce((sum, s) => sum + s.duration, 0),
     mediaSequence,

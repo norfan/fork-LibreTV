@@ -291,3 +291,49 @@ describe('parseM3u8Playlist · 片头广告剔除', () => {
     expect(parsed.segments).toHaveLength(2);
   });
 });
+
+describe('stripAdGroups · 片尾短广告段', () => {
+  /**
+   * 按《指环王：力量之戒 第三季》第 1 集实测结构构造：
+   * 正片在 /20261111/ENStoZ0l/，片尾 4 片（约 17.5s）在另一个上传目录
+   * /20261119/ODbur2pn/，且用 METHOD=NONE 切回明文——内容是博彩广告。
+   */
+  function withTrailingAd(opts: { adDir: string; adSeconds?: number; adWithKey?: boolean }): string {
+    const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:6'];
+    lines.push('#EXT-X-KEY:METHOD=AES-128,URI="/k/key.key",IV=0x00000000000000000000000000000000');
+    for (let i = 0; i < 60; i++) lines.push('#EXTINF:5,', `/20261111/ENStoZ0l/4190kb/hls/p${i}.ts`);
+    lines.push('#EXT-X-DISCONTINUITY');
+    if (opts.adWithKey !== false) lines.push('#EXT-X-KEY:METHOD=NONE');
+    const each = (opts.adSeconds ?? 17.5) / 4;
+    for (let i = 0; i < 4; i++) lines.push(`#EXTINF:${each},`, `${opts.adDir}/ad${i}.ts`);
+    lines.push('#EXT-X-ENDLIST');
+    return lines.join('\n');
+  }
+
+  it('片尾短段且目录不同：整段剔除（含其 DISCONTINUITY）', () => {
+    const out = stripAdGroups(withTrailingAd({ adDir: '/20261119/ODbur2pn/hls' }));
+    expect(out).not.toContain('ad0.ts');
+    expect(out).not.toContain('#EXT-X-DISCONTINUITY');
+    expect(out).toContain('p59.ts');
+    // 正片 60 片全部保留，只剩正片一个 KEY
+    expect(out.match(/\.ts$/gm)).toHaveLength(60);
+  });
+
+  it('片尾短段但目录与正片相同：保留（可能是正片结尾）', () => {
+    const input = withTrailingAd({ adDir: '/20261111/ENStoZ0l/4190kb/hls' });
+    expect(stripAdGroups(input)).toBe(input);
+  });
+
+  it('片尾段过长（>30s）：保留', () => {
+    const input = withTrailingAd({ adDir: '/20261119/ODbur2pn/hls', adSeconds: 60 });
+    expect(stripAdGroups(input)).toBe(input);
+  });
+
+  it('片尾短段且未切换 KEY：仍按目录判据剔除', () => {
+    const out = stripAdGroups(
+      withTrailingAd({ adDir: '/20261119/ODbur2pn/hls', adWithKey: false })
+    );
+    expect(out).not.toContain('ad0.ts');
+    expect(out).toContain('p59.ts');
+  });
+});

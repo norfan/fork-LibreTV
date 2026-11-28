@@ -16,11 +16,12 @@ import { IS_NATIVE_APP } from './native-env';
 interface NativeFilesPlugin {
   downloadDir(): Promise<{ path: string }>;
   defaultSavePath(o: { name: string }): Promise<{ path: string }>;
-  openFile(o: { path: string }): Promise<{ id: string }>;
+  openFile(o: { path: string; resumeAt?: number }): Promise<{ id: string; position?: number }>;
   writeFile(o: { id: string; data: string }): Promise<{ ok?: boolean }>;
   closeFile(o: { id: string }): Promise<{ ok?: boolean }>;
   deleteFile(o: { path: string }): Promise<{ ok?: boolean; error?: string }>;
   stat(o: { path: string }): Promise<{ exists: boolean; size: number }>;
+  finalizeMp4?(o: { path: string }): Promise<{ ok?: boolean; samples?: number; moovSize?: number }>;
 }
 
 interface NativeBridge {
@@ -28,11 +29,14 @@ interface NativeBridge {
   isNativeFs: true;
   defaultSavePath(name: string): Promise<string>;
   downloadDir(): Promise<string>;
-  openFile(path: string): Promise<string>;
+  /** 打开写入句柄；resumeAt>0 时接着该偏移写，返回实际起点（文件不匹配则为 0） */
+  openFile(path: string, resumeAt?: number): Promise<{ id: string; position: number }>;
   writeFile(id: string, data: Uint8Array): Promise<boolean>;
   closeFile(id: string): Promise<boolean>;
   deleteFile(path: string): Promise<{ ok?: boolean; error?: string }>;
   stat(path: string): Promise<{ exists: boolean; size: number }>;
+  /** 下载完成后把 fMP4 转成 progressive MP4（系统播放器兼容）；非原生端无操作 */
+  finalizeMp4?(path: string): Promise<{ ok?: boolean; samples?: number; moovSize?: number; error?: string }>;
 }
 
 function getPlugin(): NativeFilesPlugin | undefined {
@@ -81,8 +85,9 @@ export function installNativeFsBridge(): void {
     async downloadDir() {
       return (await plugin.downloadDir()).path;
     },
-    async openFile(path) {
-      return (await plugin.openFile({ path })).id;
+    async openFile(path, resumeAt) {
+      const r = await plugin.openFile({ path, resumeAt: resumeAt ?? 0 });
+      return { id: r.id, position: r.position ?? 0 };
     },
     async writeFile(id, data) {
       const res = await plugin.writeFile({ id, data: toBase64(data) });
@@ -104,6 +109,14 @@ export function installNativeFsBridge(): void {
         return await plugin.stat({ path });
       } catch {
         return { exists: false, size: 0 };
+      }
+    },
+    async finalizeMp4(path) {
+      if (typeof plugin.finalizeMp4 !== 'function') return { ok: false };
+      try {
+        return await plugin.finalizeMp4({ path });
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
   };

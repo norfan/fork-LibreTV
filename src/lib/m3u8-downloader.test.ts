@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PauseResumeController, decryptSegment, runDownloadJob } from './m3u8-downloader';
+import {
+  PauseResumeController,
+  computePlaylistFingerprint,
+  decryptSegment,
+  looksLikePlainTs,
+  resolveResumeIndex,
+  runDownloadJob,
+} from './m3u8-downloader';
 import { parseM3u8Playlist } from './m3u8-parse';
 
 const KEY = crypto.getRandomValues(new Uint8Array(16));
@@ -50,6 +57,25 @@ describe('decryptSegment', () => {
       new Uint8Array(out).every((b, i) => b === PLAINTEXT[i]);
     expect(same).toBe(false);
   });
+
+  it('源站混入未加密分片：明文 TS 原样透传（否则整集卡在尾部永远失败）', async () => {
+    // 实测《指环王：力量之戒 第三季》第 1 集最后 4 片即此形态：m3u8 拼接了两个上传
+    // 目录，后一批漏加密但 EXT-X-KEY 只在开头声明一次。特征：188 的整数倍、
+    // 每包首字节 0x47，且长度不一定是 16 的倍数（实测 3,393,588 % 16 = 4）。
+    const plain = new Uint8Array(188 * 100);
+    for (let i = 0; i < plain.length; i += 188) plain[i] = 0x47;
+    const input = plain.buffer as ArrayBuffer;
+    expect(looksLikePlainTs(input)).toBe(true);
+    const out = await decryptSegment(input, asBuf(KEY), '00'.repeat(16), 0, 5);
+    expect(new Uint8Array(out)).toEqual(plain);
+  });
+
+  it('正常密文不会被误判成明文，仍按 AES-CBC 解密', async () => {
+    const cipher = await encryptForIv(PLAINTEXT, new Uint8Array(16));
+    expect(looksLikePlainTs(cipher)).toBe(false);
+    const out = await decryptSegment(cipher, asBuf(KEY), '00'.repeat(16), 0, 0);
+    expect(new Uint8Array(out)).toEqual(PLAINTEXT);
+  });
 });
 
 function ivOf6(): Uint8Array {
@@ -88,6 +114,30 @@ describe('runDownloadJob · 失败/取消时清理部分文件', () => {
     ).rejects.toThrow(/播放列表解析失败/);
     expect(target.abort).toHaveBeenCalledTimes(1);
     expect(target.close).not.toHaveBeenCalled();
+  });
+
+  it('可续传目标失败时保留残file（close 而非 abort），下次「继续」才能接着写', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('网络断开');
+      })
+    );
+    const target = { ...makeTarget(), resumable: true, position: 0 };
+    await expect(
+      runDownloadJob({
+        taskId: 't-fail-resumable',
+        url: 'https://cdn.example.com/live/index.m3u8',
+        title: '测试',
+        format: 'TS',
+        signal: new AbortController().signal,
+        pause: new PauseResumeController(),
+        onProgress: () => {},
+        target,
+      })
+    ).rejects.toThrow(/播放列表解析失败/);
+    expect(target.abort).not.toHaveBeenCalled();
+    expect(target.close).toHaveBeenCalledTimes(1);
   });
 
   it('取消（signal 中止）：收尾调用 target.abort() 清理残file，不 close 不写文件', async () => {
@@ -263,6 +313,35 @@ describe('runDownloadJob · 边下边写', () => {
       expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]);
     }
   });
+
+  it('断点续传：从文件已有字节处接着写，只下载并追加未完成的分片', async () => {
+    const fetchDone = stubPlaylistAndSegments(4, [0, 0, 0, 0]);
+    vi.stubGlobal('caches', makeCache());
+    const writes: number[] = [];
+    const target = {
+      writes,
+      kind: 'fs' as const,
+      // 前两片已写进文件（600 字节）
+      position: 600,
+      resumable: true,
+      write: vi.fn(async (d: Uint8Array) => { writes.push(d[0]); }),
+      close: vi.fn(async () => {}),
+      abort: vi.fn(async () => {}),
+    };
+    const seen: number[] = [];
+    await runDownloadJob({
+      ...baseOpts('t-file-resume', target as never, new PauseResumeController(), (p) => seen.push(p.current)),
+      resumeIndex: 3,
+      resumeBytes: 600,
+    });
+    // 只写出第 3、4 片；第 1、2 片不再重下重写
+    expect(writes).toEqual([2, 3]);
+    expect(fetchDone[0]).toBeUndefined();
+    expect(fetchDone[1]).toBeUndefined();
+    expect(seen[0]).toBe(2); // 进度从断点续起，不归零
+    expect(seen[seen.length - 1]).toBe(4);
+    expect(target.close).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('parseM3u8Playlist · mediaSequence 与 AES URI 绝对化', () => {
@@ -295,5 +374,96 @@ describe('parseM3u8Playlist · mediaSequence 与 AES URI 绝对化', () => {
     );
     const parsed = await parseM3u8Playlist('https://cdn.example.com/a.m3u8');
     expect(parsed.mediaSequence).toBe(0);
+  });
+
+  it('METHOD=NONE 之后的分片不再套用前面的密钥（明文片不再被强行解密）', async () => {
+    // 实测《指环王：力量之戒 第三季》第 1 集末尾就是这个形态：源站用
+    // #EXT-X-DISCONTINUITY + #EXT-X-KEY:METHOD=NONE 切到另一批未加密的分片。
+    // 早期实现把 NONE 当成「忽略这一行」，导致这几片继续用 AES 解密 → OperationError，
+    // 整集永远卡在最后一个断点。
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x00000000000000000000000000000000',
+      '#EXTINF:2,',
+      'a.ts',
+      '#EXTINF:2,',
+      'b.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:5,',
+      'c.ts',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(playlist, { status: 200 })));
+
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/x/index.m3u8');
+    expect(parsed.segments[0].aesConf?.uri).toBe('https://cdn.example.com/x/key.bin');
+    expect(parsed.segments[1].aesConf?.uri).toBe('https://cdn.example.com/x/key.bin');
+    expect(parsed.segments[2].aesConf).toBeUndefined();
+    // 断开点与累计起始时间：转封装据此重排时间轴
+    expect(parsed.segments[2].discontinuity).toBe(true);
+    expect(parsed.segments[2].startTime).toBe(4);
+    expect(parsed.segments[0].discontinuity).toBe(false);
+    expect(parsed.totalDuration).toBe(9);
+  });
+});
+
+describe('resolveResumeIndex · 强杀后按文件真实大小回退续传起点', () => {
+  const samples = [
+    { index: 1, bytes: 0 },
+    { index: 100, bytes: 45_000_000 },
+    { index: 2000, bytes: 900_000_000 },
+    { index: 2090, bytes: 932_718_920 },
+  ];
+
+  it('真实 position 与断点一致：沿用 db 的 resumeIndex', () => {
+    expect(resolveResumeIndex(932_718_920, samples, 2090, 932_718_920, 2206)).toBe(2090);
+  });
+
+  it('真实 position 超前 10MB（样本不全）：回退到 <= position 的最大边界', () => {
+    // 复刻实测：db 记 932718920，文件真实 922308608，落在 2000 片边界
+    expect(resolveResumeIndex(922_308_608, samples, 2090, 932_718_920, 2206)).toBe(2000);
+  });
+
+  it('无样本但断点明显超前：按平均片长估算回退，不是原地续传', () => {
+    // recorded 900MB / 2000 片 = 450KB/片；超前 10MB ≈ 23 片
+    const got = resolveResumeIndex(890_000_000, undefined, 2000, 900_000_000, 2206);
+    expect(got).toBeLessThan(2000);
+    expect(got).toBeGreaterThan(1900);
+  });
+
+  it('position 为 0：从头写', () => {
+    expect(resolveResumeIndex(0, samples, 2090, 932_718_920, 2206)).toBe(1);
+  });
+
+  it('断点落后于真实 position：不倒退，沿用 db 值', () => {
+    expect(resolveResumeIndex(940_000_000, samples, 2090, 932_718_920, 2206)).toBe(2090);
+  });
+});
+
+describe('computePlaylistFingerprint · 续传前识别源列表变化', () => {
+  const mk = (count: number, lastUrl = 'last.ts') => ({
+    segments: Array.from({ length: count }, (_, i) => ({
+      url: `seg${i}.ts`,
+      duration: 2,
+      discontinuity: false,
+      startTime: i * 2,
+    })).map((s, i) => (i === count - 1 ? { ...s, url: lastUrl } : s)),
+    byterange: false,
+    totalDuration: count * 2,
+    mediaSequence: 0,
+  });
+
+  it('同一份列表两次解析指纹一致', () => {
+    expect(computePlaylistFingerprint(mk(2206))).toBe(computePlaylistFingerprint(mk(2206)));
+  });
+
+  it('片数变化（实测 2206 → 2214）指纹不同，必须从头下载', () => {
+    expect(computePlaylistFingerprint(mk(2206))).not.toBe(computePlaylistFingerprint(mk(2214)));
+  });
+
+  it('片数相同但内容变更（末片地址不同）指纹也不同', () => {
+    expect(computePlaylistFingerprint(mk(2206, 'a.ts'))).not.toBe(
+      computePlaylistFingerprint(mk(2206, 'b.ts'))
+    );
   });
 });

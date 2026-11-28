@@ -70,6 +70,30 @@ export interface DownloadTaskEntry {
   updatedAt: number;
   /** 磁盘直写时的最终保存路径（桌面端/FS Access）；完成后向用户展示，解决"不知下载到哪" */
   savedPath?: string;
+  /**
+   * 播放列表指纹（片数 + 首/末分片 + 总时长）。续传前重新解析并比对，
+   * 源列表变化则从头下载——实测同一 URL 几小时后片数会从 2206 变 2214，
+   * 按旧序号续传会拼出时间轴错位的坏文件。
+   */
+  playlistFingerprint?: string;
+  /** 文件层断点：下一片要写的分片序号（1 基）。失败/被杀后「继续」从这片接着写 */
+  resumeIndex?: number;
+  /** 文件层断点：该序号之前已写入文件的字节数（用于把文件截到分片边界） */
+  resumeBytes?: number;
+  /**
+   * 分片边界样本：[{ index, bytes }, ...]，index 是「下一片序号」，bytes 是该片之前已写字节。
+   * 用途：JS 的 bytesWritten 累加与底层落盘存在竞态，强杀后 resumeBytes 可能「超前」于
+   * 文件真实大小。续传时 openFile 会返回文件真实 position，据此在本数组里二分找到
+   * <= position 的最大边界，得到真正该从哪片续写，避免跳片或缺片。
+   * 只保留最近若干条（足以覆盖竞态窗口），按 index 升序。
+   */
+  checkpoints?: { index: number; bytes: number }[];
+  /**
+   * 最近一次失败的原因（人可读）。落库是为了让失败可诊断——
+   * 只弹一次性 toast 的话，用户回头再看只剩「失败」两个字，
+   * 无法判断是网络、源站还是文件本身的问题。
+   */
+  lastError?: string;
 }
 
 export const db = new Dexie('libretv') as Dexie & {
