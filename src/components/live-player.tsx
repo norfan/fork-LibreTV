@@ -8,6 +8,7 @@ import { api } from '@/lib/client-api';
 import { orderLiveCandidates } from '@/lib/live-channel-dedup';
 import { LIVE_PROBE_TTL_MS, useAppStore } from '@/lib/store';
 import { IS_NATIVE_APP } from '@/lib/native-env';
+import { attachFullscreenImmersive } from '@/lib/native-fullscreen';
 import { liveStreamBaseFor } from '@/lib/m3u8';
 
 /**
@@ -131,6 +132,9 @@ export function LivePlayer({ url, title, mirrors, onPrevChannel, onNextChannel }
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
     hintTimerRef.current = setTimeout(() => setHint(''), 2500);
   };
+
+  // 手机端：全屏时收起系统栏 + 锁横屏（WebView 自身铺不到状态栏下面）
+  useEffect(() => attachFullscreenImmersive(), []);
 
   useEffect(() => {
     if (!containerRef.current || !url) return;

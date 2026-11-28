@@ -13,6 +13,9 @@ import {
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
 import { IS_NATIVE_APP, streamProxyUrl, proxyUrl } from '@/lib/native-env';
+import { attachFullscreenImmersive } from '@/lib/native-fullscreen';
+import { attachVideoGestures, type GestureFeedback } from '@/lib/video-gestures';
+import { GestureOsd, PlayerHint } from './gesture-osd';
 
 
 /** 是否已是代理地址（同源 /api/proxy、同源 /api/live/stream 或本地代理） */
@@ -93,9 +96,12 @@ export function PlayerShell({
   const hlsRef = useRef<Hls | null>(null);
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
+  // 手势 OSD（进度/音量条）：与 hint 分开，滑动时实时刷新、松手后短暂停留
+  const [gesture, setGesture] = useState<GestureFeedback | null>(null);
   // 起播前的品牌占位图（沿用旧版 nomedia 素材），实际开始播放后隐藏
   const [showPoster, setShowPoster] = useState(true);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gestureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 始终持有最新 props/回调，避免重建播放器
   const propsRef = useRef({
@@ -125,10 +131,26 @@ export function PlayerShell({
   // 自然播完标记，卸载时不回写进度（避免覆盖「已看完」记录）
   const endedRef = useRef(false);
 
+  // 手机端：全屏时收起系统栏 + 锁横屏。
+  // Artplayer 的容器全屏（requestFullscreen）只铺满 WebView，铺不到状态栏下面，
+  // 系统栏的显示/隐藏必须交给原生（见 FullscreenPlugin）
+  useEffect(() => attachFullscreenImmersive(), []);
+
   const showHint = (text: string) => {
     setHint(text);
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
     hintTimerRef.current = setTimeout(() => setHint(''), 2500);
+  };
+
+  // 手势 OSD：滑动过程中每条反馈都续命 900ms；松手后 500ms 淡出
+  const showGesture = (feedback: GestureFeedback) => {
+    setGesture(feedback);
+    if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
+    gestureTimerRef.current = setTimeout(() => setGesture(null), 900);
+  };
+  const dismissGesture = () => {
+    if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
+    gestureTimerRef.current = setTimeout(() => setGesture(null), 500);
   };
 
   // 片段缓存开启时调大 hls.js 自身缓冲，缓冲之外的空窗由预取器补齐
@@ -329,6 +351,9 @@ export function PlayerShell({
       playsInline: true,
       airplay: true,
       hotkey: false,
+      // 关闭 ArtPlayer 内置手势：它只有横滑 seek、且竖屏也响应容易误触；
+      // 统一改由 attachVideoGestures 处理（仅全屏、横滑进度 + 竖滑音量）
+      gesture: false,
       theme: '#2563eb',
       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
       moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
@@ -479,6 +504,31 @@ export function PlayerShell({
     el?.addEventListener('touchmove', onTouchMove, { passive: false });
     el?.addEventListener('contextmenu', onContextMenu);
 
+    // —— 全屏滑动手势：横滑进度 / 竖滑音量 ——
+    // 绑在 $player（ArtPlayer 的根容器）而不是外层 containerRef：网页全屏时
+    // ArtPlayer 会把 $player 挂到 document.body，绑外层的监听会失效。
+    const cancelLongPress = () => {
+      if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+    };
+    const playerEl =
+      (art as unknown as { template?: { $player?: HTMLElement } }).template?.$player ?? null;
+    const detachGestures = attachVideoGestures(playerEl, {
+      isFullscreen: () =>
+        !!document.fullscreenElement ||
+        // 网页全屏（ArtPlayer 给 $player 加类并 fixed 定位）也当作全屏：
+        // 此时整块播放器铺满视口，手势不会与页面滚动冲突
+        !!playerEl?.classList.contains('art-fullscreen-web') ||
+        !!(art.video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean })?.webkitDisplayingFullscreen,
+      getDuration: () => art.duration || 0,
+      getCurrentTime: () => art.currentTime || 0,
+      seek: (s) => { art.currentTime = s; },
+      getVolume: () => art.volume ?? 0,
+      setVolume: (v) => { art.volume = v; },
+      onFeedback: showGesture,
+      onFeedbackEnd: dismissGesture,
+      cancelLongPress,
+    });
+
     // 卸载与页面隐藏时保存进度
     const saveOnHide = () => {
       if (document.visibilityState === 'hidden') {
@@ -498,11 +548,13 @@ export function PlayerShell({
       document.removeEventListener('keydown', shortcuts);
       document.removeEventListener('visibilitychange', saveOnHide);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+      if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
       el?.removeEventListener('touchstart', onTouchStart);
       el?.removeEventListener('touchend', onTouchEnd);
       el?.removeEventListener('touchcancel', onTouchEnd);
       el?.removeEventListener('touchmove', onTouchMove);
       el?.removeEventListener('contextmenu', onContextMenu);
+      detachGestures();
       hlsRef.current?.destroy();
       hlsRef.current = null;
       recoveryRef.current?.dispose();
@@ -555,11 +607,8 @@ export function PlayerShell({
           </button>
         </div>
       )}
-      {hint && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-black/70 text-white text-sm px-3 py-1.5 rounded-full pointer-events-none animate-fade-in">
-          {hint}
-        </div>
-      )}
+      {hint && <PlayerHint text={hint} />}
+      <GestureOsd feedback={gesture} />
       {autoplayNext && !error && (
         <div className="absolute bottom-16 right-3 text-[10px] text-muted bg-black/50 px-2 py-0.5 rounded pointer-events-none">
           自动连播已开启

@@ -9,6 +9,10 @@ import { requestShowDownloadManager } from '@/components/download-manager';
 import { Spinner } from '@/components/states';
 import { formatTime } from '@/lib/utils';
 import { IS_NATIVE_APP, localFileUrl } from '@/lib/native-env';
+import { attachFullscreenImmersive } from '@/lib/native-fullscreen';
+import { attachVideoGestures, type GestureFeedback } from '@/lib/video-gestures';
+import { GestureOsd } from '@/components/gesture-osd';
+import { useIsFullscreen } from '@/components/fullscreen-overlay';
 
 /**
  * 本地视频播放页：/watch-local?path=<绝对路径>&title=<标题>
@@ -44,7 +48,9 @@ function WatchLocalContent() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gestureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSaveRef = useRef(0);
+  const fullscreen = useIsFullscreen();
 
   const [playing, setPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
@@ -55,6 +61,7 @@ function WatchLocalContent() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
+  const [gesture, setGesture] = useState<GestureFeedback | null>(null);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [fileSize, setFileSize] = useState(0);
   const [restored, setRestored] = useState(false);
@@ -201,12 +208,68 @@ function WatchLocalContent() {
 
   const toggleFullscreen = useCallback(() => {
     const video = videoRef.current;
-    if (!video) return;
+    const wrap = wrapRef.current;
+    const v = video as (HTMLVideoElement & {
+      webkitDisplayingFullscreen?: boolean;
+      webkitEnterFullscreen?: () => void;
+      webkitExitFullscreen?: () => void;
+    }) | null;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => { /* ignore */ });
-    } else {
-      video.requestFullscreen?.().catch(() => { /* ignore */ });
+      return;
     }
+    // 已经进了 WebView 自带的全屏播放器（webkitEnterFullscreen）
+    if (v?.webkitDisplayingFullscreen) {
+      v.webkitExitFullscreen?.();
+      return;
+    }
+    // 全屏「容器」而不是 <video>：<video> 不允许子节点，手势 OSD（音量条）与
+    // 自定义控制栏都没法渲染进去；容器全屏还能同时保留进度条
+    const target: Element | null = wrap ?? v;
+    const req = target?.requestFullscreen?.bind(target);
+    if (req) {
+      req().catch(() => { v?.webkitEnterFullscreen?.(); });
+      return;
+    }
+    v?.webkitEnterFullscreen?.();
+  }, []);
+
+  // 手机端：全屏时收起系统栏 + 锁横屏（WebView 自身铺不到状态栏下面）
+  useEffect(() => attachFullscreenImmersive(), []);
+
+  // 全屏滑动手势：横滑调进度 / 竖滑调音量（仅全屏时生效，避免影响页面滚动）
+  useEffect(() => {
+    const detach = attachVideoGestures(wrapRef.current, {
+      isFullscreen: () => {
+        const v = videoRef.current as (HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }) | null;
+        return !!document.fullscreenElement || !!v?.webkitDisplayingFullscreen;
+      },
+      getDuration: () => videoRef.current?.duration || 0,
+      getCurrentTime: () => videoRef.current?.currentTime || 0,
+      seek: (s) => { if (videoRef.current) videoRef.current.currentTime = s; },
+      getVolume: () => videoRef.current?.volume ?? 0,
+      setVolume: (v) => {
+        const video = videoRef.current;
+        if (!video) return;
+        video.volume = v;
+        video.muted = v === 0;
+        setVolume(v);
+        setMuted(v === 0);
+      },
+      onFeedback: (f) => {
+        setGesture(f);
+        if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
+        gestureTimerRef.current = setTimeout(() => setGesture(null), 900);
+      },
+      onFeedbackEnd: () => {
+        if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
+        gestureTimerRef.current = setTimeout(() => setGesture(null), 500);
+      },
+    });
+    return () => {
+      detach();
+      if (gestureTimerRef.current) clearTimeout(gestureTimerRef.current);
+    };
   }, []);
 
   // 键盘快捷键：空格播放/暂停 · ←/→ 快退快进 5s · ↑/↓ 音量 · F 全屏
@@ -308,7 +371,10 @@ function WatchLocalContent() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
         <div
           ref={wrapRef}
-          className="relative aspect-video bg-black rounded-lg overflow-hidden group select-none"
+          className={`relative bg-black group select-none ${
+            // 全屏后由 UA 铺满视口：去掉 aspect-video 与圆角，避免出现信箱边
+            fullscreen ? 'w-full h-full' : 'aspect-video rounded-lg overflow-hidden'
+          }`}
           onMouseMove={wakeControls}
           onDoubleClick={toggleFullscreen}
         >
@@ -496,6 +562,9 @@ function WatchLocalContent() {
               </div>
             </div>
           </div>
+
+          {/* 手势 OSD：横滑显示目标时间，竖滑显示音量条（全屏可见） */}
+          <GestureOsd feedback={gesture} />
         </div>
 
         {/* 文件信息与快捷键说明 */}
