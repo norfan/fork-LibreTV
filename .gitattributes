@@ -1,0 +1,5 @@
+# Shell / Gradle 启动脚本必须以 LF 检出：
+# 本机 core.autocrlf=true，若不显式指定，Linux/macOS 上会因 shebang 尾部的 \r
+# 报 "bad interpreter: No such file or directory"，导致 gradlew 无法执行。
+*.sh            text eol=lf
+android/gradlew text eol=lf

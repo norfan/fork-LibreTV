@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- 向下箭头 + 底线，通知栏小图标要求纯白单色 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M11,3h2v9h3l-4,5 -4,-5h3z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M5,19h14v2H5z" />
+</vector>

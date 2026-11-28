@@ -14,8 +14,12 @@ vitest-results.json
 .workbuddy/
 generated-images/
 
-# Android 原生壳（本机打包用，暂不入库；APK 走 GitHub Release 分发）
-/android/
+# Android 原生壳：源码入库（自定义插件、下载/转码、返回键、签名配置都在这里），
+# 构建产物与前端拷贝由 android/.gitignore 忽略（build/、.gradle/、local.properties、
+# app/src/main/assets/public 等），APK 仍走 GitHub Release 分发
+/android/app/build/
+/android/.gradle/
+/android/build/
 
 # 构建与分发产物
 /build/
