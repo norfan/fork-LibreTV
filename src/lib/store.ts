@@ -136,27 +136,6 @@ export function keyBelongsToSubscription(key: string, prefix: string): boolean {
   return key === prefix || key.startsWith(`${prefix}_`);
 }
 
-/** 点播源自动停用阈值：连续失败/超时达到该次数即暂停该源参与搜索 */
-export const SOURCE_DISABLE_THRESHOLD = 2;
-/**
- * 自动停用阶梯（毫秒），按「第几次被自动停用」逐级加重：
- * 固定时长的问题是，彻底挂掉的源会每隔 30 分钟被重新试一次、每次都要白等一轮超时；
- * 而偶发的网络抖动又不该被长期惩罚，所以第 1 级保持得很轻。
- * 下标 i 对应第 i+1 次停用；超出数组长度则进入长期停用（permanent）。
- */
-export const SOURCE_DISABLE_LADDER = [30 * 60 * 1000, 24 * 60 * 60 * 1000];
-
-/** 一次「源被自动停用」的事件，供调用方按级别提示 */
-export interface SourceDisableEvent {
-  key: string;
-  /** 本次是第几次被自动停用（从 1 起） */
-  level: number;
-  /** 是否已进入长期停用（阶梯用尽，需手动恢复） */
-  permanent: boolean;
-  /** 本次停用时长（毫秒）；长期停用时为 undefined */
-  ttlMs?: number;
-}
-
 /** 点播源健康度条目（按 sourceKey），随搜索结果滚动更新 */
 export interface SourceHealthEntry {
   ok: boolean;
@@ -165,11 +144,9 @@ export interface SourceHealthEntry {
   timedOut?: boolean;
   /** 连续失败/超时次数；成功时归零 */
   failStreak: number;
-  /** 命中阈值后的停用截止时间（epoch ms）；恢复成功后清除 */
+  /** 以下三个字段仅为兼容旧版持久化数据保留，读时会被清洗、不再写入 */
   disabledUntil?: number;
-  /** 累计的自动停用等级（决定惩罚时长）；每成功一次降一级 */
   disableCount?: number;
-  /** 阶梯用尽后的长期停用：不设到期时间，只能由用户手动恢复 */
   permanent?: boolean;
   timestamp: number;
 }
@@ -241,15 +218,12 @@ interface AppState extends AppSettings {
   setLiveProbeResults: (entries: Record<string, LiveProbeEntry>) => void;
   clearLiveProbeResults: () => void;
   /**
-   * 记录一次搜索的逐源健康度；连续失败/超时达到阈值即暂停该源参与搜索。
-   * 停用时长按阶梯逐级加重（30 分钟 → 24 小时 → 长期停用），且每成功一次降一级：
-   * 偶发抽风的源会自行回落，从未成功过的死源才会升到长期停用。
-   * 不直接改 selectedKeys（用户勾选意图保留，且避免变更引用触发搜索重发），
-   * 参与搜索与否由调用方经 isSourceDisabled 过滤。
-   * 返回本次「新进入停用」的事件列表（供调用方按级别 toast 提示）。
+   * 记录一次搜索的逐源健康度（成功/耗时/失败原因/连续失败次数），仅供展示。
+   * 源是否参与搜索完全由用户手动勾选决定（selectedKeys / 订阅开关）：连接失败
+   * 可能只是临时抖动，系统不再自动禁用任何源，也不改 selectedKeys。
    */
-  recordSourceHealth: (outcomes: SourceSearchOutcome[]) => SourceDisableEvent[];
-  /** 清除单个源的健康度记录（手动恢复入口） */
+  recordSourceHealth: (outcomes: SourceSearchOutcome[]) => void;
+  /** 清除单个源的健康度记录 */
   clearSourceHealth: (key: string) => void;
   markEnvSubsSeen: (urls: string[]) => void;
   updateSettings: (patch: Partial<Omit<AppSettings, 'customAPIs' | 'selectedKeys'>>) => void;
@@ -645,55 +619,31 @@ export const useAppStore = create<AppState>()(
         if (outcomes.length === 0) return [];
         const now = Date.now();
         const health: Record<string, SourceHealthEntry> = {};
-        // 顺带清理陈旧条目：超过 7 天没再参与过搜索的源，其惩罚等级一并作废
+        // 顺带清理陈旧条目：超过 7 天没再参与过搜索的源，其失败计数一并作废。
+        // 同时剥掉历史版本写入的自动停用字段——现在源是否参与搜索完全由用户手动
+        // 勾选决定（selectedKeys / 订阅开关），系统不再因超时/失败自动禁用任何源。
         for (const [key, e] of Object.entries(get().sourceHealth)) {
-          if (now - e.timestamp < 7 * 24 * 60 * 60 * 1000) health[key] = e;
+          if (now - e.timestamp >= 7 * 24 * 60 * 60 * 1000) continue;
+          const { disabledUntil: _until, permanent: _permanent, disableCount: _count, ...rest } = e;
+          health[key] = rest;
         }
-        const events: SourceDisableEvent[] = [];
         for (const o of outcomes) {
           const prev = health[o.sourceKey];
-          // 停用期已过 → 上一次的连续失败已被「停用 + 恢复」打断，重新从 1 开始累计
-          const interrupted = !!prev?.disabledUntil && prev.disabledUntil <= now;
-          const failStreak = o.ok ? 0 : interrupted ? 1 : (prev?.failStreak ?? 0) + 1;
-          // 成功一次即降一级（而非清零）：偶发抽风的源会自己降回来，
-          // 从未成功过的死源才会一路升到长期停用
-          const disableCount = o.ok
-            ? Math.max(0, (prev?.disableCount ?? 0) - 1)
-            : (prev?.disableCount ?? 0);
-          // entry 覆盖旧记录：成功时停用标记随之消失（立即恢复）
-          const entry: SourceHealthEntry = {
+          const failStreak = o.ok ? 0 : (prev?.failStreak ?? 0) + 1;
+          // 只记录健康度用于展示（上次耗时/失败原因/连续失败次数），不做任何自动禁用。
+          // 源连续失败可能只是源站临时抽风或网络抖动，是否停用交给用户在设置里手动决定。
+          health[o.sourceKey] = {
             ok: o.ok,
             ms: o.ms,
             error: o.error,
             timedOut: o.timedOut,
             failStreak,
-            disableCount,
             timestamp: now,
           };
-          if (!o.ok && failStreak >= SOURCE_DISABLE_THRESHOLD) {
-            const alreadyDisabled = prev?.permanent === true || (prev?.disabledUntil ?? 0) > now;
-            if (alreadyDisabled) {
-              // 已在停用期内（正常不会参与搜索，此处仅作防御）：保持原等级与截止时间
-              entry.disableCount = prev?.disableCount ?? disableCount;
-              entry.disabledUntil = prev?.disabledUntil;
-              entry.permanent = prev?.permanent;
-            } else {
-              // 第 N 次被停用 → 取阶梯第 N 级；阶梯用尽则进入长期停用
-              const nextLevel = disableCount + 1;
-              const ttlMs: number | undefined = SOURCE_DISABLE_LADDER[nextLevel - 1];
-              entry.disableCount = nextLevel;
-              if (ttlMs === undefined) {
-                entry.permanent = true;
-              } else {
-                entry.disabledUntil = now + ttlMs;
-              }
-              events.push({ key: o.sourceKey, level: nextLevel, permanent: ttlMs === undefined, ttlMs });
-            }
-          }
-          health[o.sourceKey] = entry;
         }
         set({ sourceHealth: health });
-        return events;
+        // 不再产生「源被自动停用」事件：调用方的过期 toast 提示因此自然不再触发。
+        return [];
       },
 
       clearSourceHealth: (key) => {
@@ -741,8 +691,10 @@ export const useAppStore = create<AppState>()(
       storage: createJSONStorage(createThrottledStorage),
       // v1：直播源新增归属字段、最近观看新增 sourceUrl。
       // v2：直播源归属改为多引用（fromSubscription 单值 → fromSubscriptions 数组）。
+      // v3：移除源自动禁用——清洗 sourceHealth 里旧版写入的停用标记，
+      // 避免老用户升级后源仍被历史标记挡在搜索之外（现在只认手动勾选）。
       // 此前未声明 version 的存量数据会被视为 v0 并走 migrate 补齐。
-      version: 2,
+      version: 3,
       migrate: (persisted, version) => {
         const state = { ...((persisted ?? {}) as Partial<AppState>) };
         if (!Array.isArray(state.liveRecent)) state.liveRecent = [];
@@ -764,6 +716,16 @@ export const useAppStore = create<AppState>()(
               fromSubscriptions,
             };
           });
+        }
+        if (version < 3 && state.sourceHealth) {
+          // 旧版本会因连续超时把源标记为「自动停用」；该机制已移除，
+          // 剥掉这些字段，让所有源回到「由用户手动勾选决定」的状态。
+          const cleaned: Record<string, SourceHealthEntry> = {};
+          for (const [key, e] of Object.entries(state.sourceHealth)) {
+            const { disabledUntil: _until, permanent: _permanent, disableCount: _count, ...rest } = e;
+            cleaned[key] = rest;
+          }
+          state.sourceHealth = cleaned;
         }
         return state as AppState;
       },

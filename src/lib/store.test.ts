@@ -8,7 +8,7 @@ vi.mock('./db', () => ({
   saveLiveProbeResults: vi.fn(async () => {}),
 }));
 
-import { isInDisabledSubscription, isSourceDisabled, keyBelongsToSubscription, SOURCE_DISABLE_LADDER, subKeyPrefix, useAppStore } from './store';
+import { isInDisabledSubscription, isSourceDisabled, keyBelongsToSubscription, subKeyPrefix, useAppStore } from './store';
 import type { SourceConfig } from './types';
 
 const store = () => useAppStore.getState();
@@ -272,81 +272,56 @@ describe('可撤销删除与订阅同步状态', () => {
   });
 });
 
-describe('点播源自动停用阶梯', () => {
+describe('点播源健康度（不自动禁用，仅手动）', () => {
   const fail = (key: string) => ({ sourceKey: key, ok: false, error: '超时', list: [] });
   const okOutcome = (key: string) => ({ sourceKey: key, ok: true, ms: 12, list: [] });
-  /** 连续两次搜索失败（每次搜索各记录一次），返回两次调用产生的停用事件合集 */
-  const failTwice = (key: string) => [
-    ...store().recordSourceHealth([fail(key)]),
-    ...store().recordSourceHealth([fail(key)]),
-  ];
-  /** 模拟停用到期：把截止时间挪到过去 */
-  const expire = (key: string) => {
-    const entry = store().sourceHealth[key];
-    useAppStore.setState({
-      sourceHealth: { ...store().sourceHealth, [key]: { ...entry, disabledUntil: Date.now() - 1 } },
-    });
-  };
 
   beforeEach(() => useAppStore.setState({ sourceHealth: {} }));
 
-  it('达到阈值才停用，首次为 30 分钟', () => {
+  it('连续失败只累加失败次数，不产生停用事件、不自动禁用', () => {
+    // 临时连不上不该让源被系统自动停用；是否启用只由用户手动勾选决定
     expect(store().recordSourceHealth([fail('a')])).toEqual([]);
+    expect(store().recordSourceHealth([fail('a')])).toEqual([]);
+    expect(store().recordSourceHealth([fail('a')])).toEqual([]);
+    expect(store().sourceHealth['a'].failStreak).toBe(3);
     expect(isSourceDisabled(store(), 'a')).toBe(false);
-
-    const events = failTwice('a');
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ key: 'a', level: 1, permanent: false, ttlMs: SOURCE_DISABLE_LADDER[0] });
-    expect(isSourceDisabled(store(), 'a')).toBe(true);
+    // 不写入任何自动停用字段
+    expect(store().sourceHealth['a'].disabledUntil).toBeUndefined();
+    expect(store().sourceHealth['a'].permanent).toBeUndefined();
+    expect(store().sourceHealth['a'].disableCount).toBeUndefined();
   });
 
-  it('到期恢复后再次连续失败 → 升级为 24 小时', () => {
-    failTwice('a');
-    expire('a');
-    // 到期即恢复参与搜索（懒判断，无需清理标记）
-    expect(isSourceDisabled(store(), 'a')).toBe(false);
-
-    const events = failTwice('a');
-    expect(events[0]).toMatchObject({ level: 2, permanent: false, ttlMs: SOURCE_DISABLE_LADDER[1] });
-  });
-
-  it('阶梯用尽 → 长期停用，不随到期恢复，须手动清除', () => {
-    failTwice('a');
-    expire('a');
-    failTwice('a');
-    expire('a');
-    const events = failTwice('a');
-    expect(events[0]).toMatchObject({ level: 3, permanent: true });
-    expect(events[0].ttlMs).toBeUndefined();
-
-    // 即便把停用时间挪到过去也不会自动恢复
-    expire('a');
-    expect(isSourceDisabled(store(), 'a')).toBe(true);
-
-    store().clearSourceHealth('a');
-    expect(isSourceDisabled(store(), 'a')).toBe(false);
-  });
-
-  it('成功一次降一级：偶发抽风的源不会一路升到长期停用', () => {
-    failTwice('a'); // 第 1 级
-    expire('a');
-    failTwice('a'); // 第 2 级
-    expire('a');
+  it('成功一次清零失败连击', () => {
+    store().recordSourceHealth([fail('a')]);
+    store().recordSourceHealth([fail('a')]);
+    expect(store().sourceHealth['a'].failStreak).toBe(2);
 
     store().recordSourceHealth([okOutcome('a')]);
-    expect(store().sourceHealth['a'].disableCount).toBe(1);
-
-    const events = failTwice('a');
-    expect(events[0]).toMatchObject({ level: 2, permanent: false });
-  });
-
-  it('成功后立即清除停用标记与失败连击', () => {
-    failTwice('a');
-    expect(isSourceDisabled(store(), 'a')).toBe(true);
-
-    store().recordSourceHealth([okOutcome('a')]);
-    expect(isSourceDisabled(store(), 'a')).toBe(false);
     expect(store().sourceHealth['a'].failStreak).toBe(0);
+    expect(store().sourceHealth['a'].ok).toBe(true);
+    expect(isSourceDisabled(store(), 'a')).toBe(false);
+  });
+
+  it('清理历史遗留的自动停用标记', () => {
+    // 老版本持久化下来的停用标记会在下一次记录健康度时被剥掉
+    useAppStore.setState({
+      sourceHealth: {
+        a: {
+          ok: false,
+          failStreak: 2,
+          disabledUntil: Date.now() + 60_000,
+          permanent: true,
+          disableCount: 3,
+          timestamp: Date.now(),
+        },
+      },
+    });
+    expect(isSourceDisabled(store(), 'a')).toBe(true);
+
+    store().recordSourceHealth([fail('a')]);
+    expect(isSourceDisabled(store(), 'a')).toBe(false);
+    expect(store().sourceHealth['a'].disabledUntil).toBeUndefined();
+    expect(store().sourceHealth['a'].permanent).toBeUndefined();
   });
 });
 
